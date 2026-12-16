@@ -8,7 +8,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)](LICENSE)
 [![KingCobra](https://img.shields.io/badge/KingCobra-2.10.2-3b82f6?style=flat-square)](https://github.com/DivyanshuSinha136)
 [![KGPU](https://img.shields.io/badge/KGPU-2.3.0-8b5cf6?style=flat-square)](https://github.com/DivyanshuSinha136/KGPU)
-[![Platform](https://img.shields.io/badge/tested-Linux%20x86--64-64748b?style=flat-square)](#limits)
+[![Platform](https://img.shields.io/badge/tested-Linux%20%C2%B7%20Windows-64748b?style=flat-square)](#testing)
+[![GPU](https://img.shields.io/badge/GPU-tested%20on%20real%20hardware-8b5cf6?style=flat-square)](#testing)
 [![Offline](https://img.shields.io/badge/runs-100%25%20offline-14b8a6?style=flat-square)](#about)
 
 **Fast, predictable, offline summaries of your documents. No cloud, no tokens, no surprises.**
@@ -58,7 +59,7 @@ inspectable tool for pulling out what a document already says.
 
 - The **KingCobra compiler `kcs` 2.10.2** (or newer) on your `PATH`.
 - For a `kcs build`: network access to GitHub on the first build only. `kcs` fetches KGPU and pins it in `kcs.lock`.
-- A GPU is optional. KDocAI works without one.
+- A GPU is optional. KDocAI works without one, and the KGPU path has been tested on a real GPU.
 
 ### Build
 
@@ -314,8 +315,11 @@ kcs test --release           # the same, optimised
 tests/run_all.sh             # the classic script (uses the KGPU copy in deps/kgpu)
 ```
 
+**Verified on real hardware.** The suite passes on **Linux** and **Windows**, and the KGPU path has been run on a **real GPU**
+(not only on KGPU's CPU interpreter). Run `kdai bench` on your own machine to see the speed-up for your device.
+
 The suite has six test files: core logic, utilities, the compute layer, the model, a **KGPU-versus-host training parity** test, and
-sessions. They pass on KGPU 2.3.0 in both profiles. The parity test checks that the KGPU path and the host-loop path produce the
+sessions. They pass on KGPU 2.3.0 in both the debug and release profiles. The parity test checks that the KGPU path and the host-loop path produce the
 same numbers.
 
 `KCS_FLAGS=--check tests/run_all.sh` adds runtime checks to the host-only tests. KGPU wraps integers on purpose inside its kernel
@@ -351,9 +355,9 @@ assets/                README banner, divider, footer and icons (SVG)
 
 Read these before you rely on KDocAI.
 
-- **Not tested on a physical GPU.** The KGPU kernels were verified on KGPU's CPU interpreter, which is a slow reference validator.
-  On a real device, `kdai bench` reports the speed-up. Real-GPU runs are untested by the author of this build.
-- **Platforms.** Tested on Linux x86-64. The macOS and Windows file and terminal code paths are written but untested.
+- **GPU coverage.** The KGPU path has been tested on a real GPU. That covers the device and backend it ran on, not every vendor
+  and driver. KGPU also has a CPU interpreter for validation, which is slow by design. `kdai bench` reports the speed on your device.
+- **Platforms.** Tested on Linux and Windows. The macOS file and terminal code paths are written but untested.
 - **Model quality.** The demo model is trained on 10 tiny documents and is not general-purpose. The CLI ignores it unless you pass
   `--model` or set `KDAI_MODEL`. Train your own on a real corpus.
 - **English-oriented.** Stop words, the stemmer and cue phrases assume English. Other languages work only through the
