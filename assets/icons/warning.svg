@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#f59e0b" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="warning">
+<g><animateTransform attributeName="transform" type="scale" additive="sum" values="1;1.040;1" dur="2s" repeatCount="indefinite"/>
+<path d="M32 8L58 54H6z"/><path d="M32 26v14"/><circle cx="32" cy="46" r="1.500" fill="#f59e0b"/></g>
+</svg>

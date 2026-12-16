@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#3b82f6" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="library">
+<path d="M12 10h12v44H12zM28 10h12v44H28z"/><path d="M44 16l12 3-9 36-12-3z" stroke="#f59e0b"><animateTransform attributeName="transform" type="rotate" values="0 44 54;-4 44 54;0 44 54" dur="3s" repeatCount="indefinite"/></path>
+<path d="M12 20h12M28 20h12" stroke-opacity=".5"/>
+</svg>

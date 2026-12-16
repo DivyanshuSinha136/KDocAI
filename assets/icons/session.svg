@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#8b5cf6" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="session">
+<path d="M10 14h44a2 2 0 0 1 2 2v24a2 2 0 0 1-2 2H30l-10 9v-9H10a2 2 0 0 1-2-2V16a2 2 0 0 1 2-2z"/>
+<g fill="#8b5cf6" stroke="none"><circle cx="22" cy="28" r="3"><animate attributeName="cy" values="28;23;28" dur="1.2s" repeatCount="indefinite" /></circle><circle cx="32" cy="28" r="3"><animate attributeName="cy" values="28;23;28" dur="1.2s" repeatCount="indefinite" begin=".2s"/></circle><circle cx="42" cy="28" r="3"><animate attributeName="cy" values="28;23;28" dur="1.2s" repeatCount="indefinite" begin=".4s"/></circle></g>
+</svg>

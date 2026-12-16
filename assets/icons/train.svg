@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#f59e0b" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="train">
+<path d="M10 10v44h44"/>
+<path id="p" d="M14 16C24 18 24 36 34 40S46 44 52 44" stroke="#f59e0b" stroke-dasharray="60" stroke-dashoffset="60"><animate attributeName="stroke-dashoffset" values="60;0;0" dur="3s" repeatCount="indefinite" keyTimes="0;.7;1"/></path>
+<circle r="3.5" fill="#f59e0b" stroke="none"><animateMotion dur="3s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;.7;1" calcMode="linear"><mpath href="#p"/></animateMotion></circle>
+</svg>

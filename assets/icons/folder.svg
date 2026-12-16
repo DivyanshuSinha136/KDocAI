@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#f59e0b" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="folder">
+<path d="M6 16a2 2 0 0 1 2-2h16l6 7h26a2 2 0 0 1 2 2v27a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2z"/>
+<path d="M16 38h32M16 46h20" stroke-opacity=".5"/><path d="M16 38h32" stroke="#f59e0b" stroke-dasharray="32" stroke-dashoffset="32"><animate attributeName="stroke-dashoffset" values="32;0;0;32" dur="3.4s" repeatCount="indefinite" keyTimes="0;.3;.8;1"/></path>
+</svg>

@@ -1,0 +1,36 @@
+# kcs.toml -- project manifest for KDocAI (KDAI)
+# Build: `kcs build` (debug) | `kcs build --release`     Test: `kcs test`     Run: `kcs run -- <file> -n 3`
+# Needs kcs 2.10.2 or newer.
+
+[package]
+name        = "kdocai"
+version     = "1.0.0"
+description = "KDocAI (KDAI): a trainable document summarizer for TXT and Markdown, written in KingCobra and accelerated with KGPU."
+license     = "MIT"
+authors     = ["Divyanshu Sinha"]
+repository  = "https://github.com/DivyanshuSinha136/kdocai"
+kind        = "exe"
+entry       = "cli/kdai.kc"
+
+[build]
+opt      = 1                 # default level; the profiles below override it
+warnings = ["all"]           # -Wall
+out-dir  = "build"           # binaries and the build cache go here
+
+# `kcs build` (default profile): fast to compile, with debug symbols
+[profile.debug]
+opt     = 0
+symbols = true
+
+# `kcs build --release`
+[profile.release]
+opt     = 1
+symbols = false
+
+[test]
+dir = "tests"                # every file here that defines `fn main` is one test
+
+# Pinned in kcs.lock by commit and SHA-256 of the files; run `kcs fetch` to (re)resolve it.
+# This replaces the old vendored copy (deps/kgpu, KGPU 2.2.0) and the `include = ["deps/kgpu"]` line.
+[dependencies]
+kgpu = "github.com/DivyanshuSinha136/KGPU@2.3.0"
