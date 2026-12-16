@@ -1,0 +1,279 @@
+//! kdai_features -- turns a document into numbers: hashed TF-IDF sentence vectors, sentence similarity,
+//! a GPU TextRank centrality and the hand-made feature row the neural scorer reads.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_doc.kc";
+import "kdai_compute.kc";
+import "kdai_config.kc";
+
+const KD_K = 14;          // features per sentence
+
+/// Analysis of (a slice of) one document.  Sentence i of the analysis is document sentence idx[i].
+struct KdAn {
+    doc: *KdDoc,
+    S: int,
+    V: int,
+    idx: *int,
+    rp: *int, ci: *int, cv: *f32,     // sparse L2-normalised TF-IDF rows (CSR)
+    F: *f32,                           // S x KD_K features
+    sim: *f32,                         // S x S similarity (lexical, later blended with the learned embedding)
+    tr: *f32,                          // TextRank, min-max scaled to [0,1]
+    cent: *f32, titl: *f32, qrel: *f32,
+    heur: *f32,                        // hand-made salience in [0,1]
+    pm: *f32,                          // neural salience in [0,1] (0 until a model has scored)
+    score: *f32,                       // final salience
+    scored: bool
+}
+
+fn kd_an_free(a: *KdAn) {
+    if a == null { return; }
+    free(a->idx as *u8); free(a->rp as *u8); free(a->ci as *u8); free(a->cv as *u8); free(a->F as *u8);
+    free(a->sim as *u8); free(a->tr as *u8); free(a->cent as *u8); free(a->titl as *u8); free(a->qrel as *u8);
+    free(a->heur as *u8); free(a->pm as *u8); free(a->score as *u8); free(a as *u8);
+}
+
+/// does the (lower-cased) sentence carry a summarising cue?
+var kd_cues: *u8 = "in conclusion|in summary|to summarize|to summarise|in short|overall,|this paper|this article|this report|this document|we propose|we present|we show|we find|results show|results indicate|the main|the key|the goal|the purpose|most important|significant|as a result|importantly|notably|highlights|concludes|demonstrate";
+fn kd_has_cue(lc: *u8) -> bool {
+    let t = kd_cues; var i = 0;
+    while t[i] != 0 {
+        let a = i;
+        while t[i] != 0 && t[i] != '|' { i++; }
+        let c = kd_sub(t, a, i);
+        let hit = strstr(lc, c) >= 0;
+        free(c);
+        if hit { return true; }
+        if t[i] == '|' { i++; }
+    }
+    return false;
+}
+
+/// Hash content tokens of `text` into a sparse bucket->count list (unigrams weight 1, bigrams weight 0.5).
+/// Appends bucket ids to `b` and weights to `w`.
+fn kd_hash_tokens(text: *u8, V: int, b: *Vec<int>, w: *Vec<float>) {
+    var toks: Vec<*u8>;
+    kd_content_tokens(text, &toks);
+    for i in 0..toks.n {
+        b->push(kd_hash_bytes(toks.p[i], strlen(toks.p[i]), 0) % V); w->push(1.0);
+        if i + 1 < toks.n {
+            let k = kd_cat3(toks.p[i], " ", toks.p[i + 1]);
+            b->push(kd_hash_bytes(k, strlen(k), 7) % V); w->push(0.5);
+            free(k);
+        }
+    }
+    kd_free_strings(&toks);
+}
+
+/// Dense scratch -> sparse row builder: adds one vector from (b, w) with sublinear tf and the given idf.
+fn kd_make_row(an: *KdAn, row: int, pos: *int, b: *Vec<int>, w: *Vec<float>, idf: *float, tmp: *float, touched: *Vec<int>) {
+    touched->clear();
+    for i in 0..b->n {
+        let k = b->p[i];
+        if tmp[k] == 0.0 { touched->push(k); }
+        tmp[k] += w->p[i];
+    }
+    var nrm = 0.0;
+    for t in 0..touched->n {
+        let k = touched->p[t];
+        let v = (1.0 + log(tmp[k])) * idf[k];
+        tmp[k] = v; nrm += v * v;
+    }
+    nrm = sqrt(nrm); if nrm < 1.0e-9 { nrm = 1.0; }
+    // keep buckets in ascending order for stable output
+    for i in 1..touched->n {
+        let k = touched->p[i]; var j = i - 1;
+        while j >= 0 && touched->p[j] > k { touched->p[j + 1] = touched->p[j]; j--; }
+        touched->p[j + 1] = k;
+    }
+    for t in 0..touched->n {
+        let k = touched->p[t];
+        an->ci[*pos] = k; an->cv[*pos] = (tmp[k] / nrm) as f32; (*pos)++;
+        tmp[k] = 0.0;
+    }
+}
+
+/// Sparse rows -> dense matrix rows [first, first+cnt) written into dst (cnt x V, caller zeroed or not: it is cleared here)
+fn kd_densify(an: *KdAn, first: int, cnt: int, dst: *f32) {
+    memset(dst as *u8, 0, cnt * an->V * 4);
+    for r in 0..cnt {
+        let i = first + r;
+        for p in an->rp[i]..an->rp[i + 1] { dst[r * an->V + an->ci[p]] = an->cv[p]; }
+    }
+}
+
+fn kd_vnorm(v: *f32, n: int) -> float { var s = 0.0; for i in 0..n { s += v[i] * v[i]; } return sqrt(s); }
+
+/// usable sentence ids in [from, to): long enough, not too long
+fn kd_usable_ids(doc: *KdDoc, from: int, to: int, cfg: *KdCfg, out: *Vec<int>) {
+    for i in from..to {
+        let s = doc->sents.p[i];
+        if s.nwords >= cfg->min_words && s.nwords <= cfg->max_words { out->push(i); }
+    }
+}
+
+/// Analyse the usable sentences of [from, to).
+fn kd_analyze(dev: *KdDev, doc: *KdDoc, from: int, to: int, V: int, cfg: *KdCfg) -> *KdAn {
+    var ids: Vec<int>;
+    kd_usable_ids(doc, from, to, cfg, &ids);
+    let an = kd_analyze_ids(dev, doc, ids.p, ids.n, V, cfg);
+    ids.release();
+    return an;
+}
+
+/// Analyse an explicit list of document sentence ids (ascending).  `query` in cfg may be null.
+/// The expensive steps (similarity, TextRank, centroid / title / query relevance) run on `dev`.
+fn kd_analyze_ids(dev: *KdDev, doc: *KdDoc, ids: *int, nids: int, V: int, cfg: *KdCfg) -> *KdAn {
+    let an = alloc(sizeof(KdAn)) as *KdAn;
+    an->doc = doc; an->V = V;
+    let S = nids; an->S = S;
+    if S == 0 { return an; }
+    an->idx = alloc(S * 8) as *int;
+    for i in 0..S { an->idx[i] = ids[i]; }
+
+    // ---- tokens -> buckets
+    var bk: Vec<Vec<int>>; var wt: Vec<Vec<float>>;
+    let df = alloc(V * 8) as *float;           // doc frequency per bucket (as float)
+    let stamp = alloc(V * 8) as *int;
+    var nnz = 0;
+    for i in 0..S {
+        var b: Vec<int>; var w: Vec<float>;
+        kd_hash_tokens(doc->sents.p[an->idx[i]].text, V, &b, &w);
+        for t in 0..b.n { let k = b.p[t]; if stamp[k] != i + 1 { stamp[k] = i + 1; df[k] += 1.0; nnz++; } }
+        bk.push(b); wt.push(w);
+    }
+    free(stamp as *u8);
+    let idf = alloc(V * 8) as *float;
+    for k in 0..V { idf[k] = log((S as float + 1.0) / (df[k] + 0.5)) + 1.0; }
+    free(df as *u8);
+
+    // title / headings and the query as extra rows
+    var tb: Vec<int>; var tw: Vec<float>; var qb: Vec<int>; var qw: Vec<float>;
+    kd_hash_tokens(doc->title, V, &tb, &tw);
+    for i in 1..doc->sections.n { kd_hash_tokens(doc->sections.p[i].title, V, &tb, &tw); }
+    let has_q = cfg->query != null && strlen(cfg->query) > 0;
+    if has_q { kd_hash_tokens(cfg->query, V, &qb, &qw); }
+
+    an->rp = alloc((S + 1) * 8) as *int;
+    an->ci = alloc((nnz + 1) * 8) as *int;
+    an->cv = alloc((nnz + 1) * 4) as *f32;
+    let tmp = alloc(V * 8) as *float;
+    var touched: Vec<int>;
+    var pos = 0;
+    for i in 0..S { an->rp[i] = pos; kd_make_row(an, i, &pos, &bk.p[i], &wt.p[i], idf, tmp, &touched); }
+    an->rp[S] = pos;
+    // title and query rows (dense, host)
+    let Q = alloc(3 * V * 4) as *f32;                 // rows: centroid, title, query
+    {
+        var tcount = 0;
+        let tmp2 = alloc(V * 8) as *float;
+        for i in 0..tb.n { tmp2[tb.p[i]] += tw.p[i]; }
+        var nn = 0.0;
+        for i in 0..tb.n { let k = tb.p[i]; if tmp2[k] > 0.0 { let v = (1.0 + log(tmp2[k])) * idf[k]; Q[V + k] = v as f32; nn += v * v; tmp2[k] = 0.0; tcount++; } }
+        nn = sqrt(nn); if nn > 0.0 { for k in 0..V { Q[V + k] = Q[V + k] / nn as f32; } }
+        if has_q {
+            for i in 0..qb.n { tmp2[qb.p[i]] += qw.p[i]; }
+            nn = 0.0;
+            for i in 0..qb.n { let k = qb.p[i]; if tmp2[k] > 0.0 { let v = (1.0 + log(tmp2[k])) * idf[k]; Q[2 * V + k] = v as f32; nn += v * v; tmp2[k] = 0.0; } }
+            nn = sqrt(nn); if nn > 0.0 { for k in 0..V { Q[2 * V + k] = Q[2 * V + k] / nn as f32; } }
+        }
+        free(tmp2 as *u8);
+    }
+    for i in 0..S { bk.p[i].release(); wt.p[i].release(); }
+    bk.release(); wt.release(); tb.release(); tw.release(); qb.release(); qw.release(); touched.release();
+    free(tmp as *u8); free(idf as *u8);
+
+    // ---- device work
+    let X = kd_mat_new(dev, S, V);
+    {
+        let xh = alloc(S * V * 4) as *f32;
+        kd_densify(an, 0, S, xh);
+        kd_mat_set(X, xh);
+        // centroid row = mean of rows
+        let cs = kd_mat_new(dev, 1, V);
+        kd_colsum(cs, X);
+        let csh = kd_mat_host(cs);
+        let nrm = kd_vnorm(csh, V);
+        for k in 0..V { Q[k] = nrm > 1.0e-9 ? csh[k] / nrm as f32 : 0.0; }
+        free(csh as *u8); kd_mat_free(cs); free(xh as *u8);
+    }
+    let Qm = kd_mat_from(dev, Q, 3, V);
+    let R = kd_mat_new(dev, S, 3);
+    kd_gemm(R, X, Qm, 0, 1, 1.0, 0.0, null);                    // relevance of every sentence to centroid / title / query
+    let L = kd_mat_new(dev, S, S);
+    kd_gemm(L, X, X, 0, 1, 1.0, 0.0, null);                     // lexical cosine similarity
+    kd_dev_sync(dev);
+    let Rh = kd_mat_host(R);
+    an->sim = kd_mat_host(L);
+    // TextRank on the similarity graph, entirely on the device
+    an->tr = alloc(S * 4) as *f32;
+    {
+        // diagonal off, so a sentence does not vote for itself
+        for i in 0..S { an->sim[i * S + i] = 0.0; }
+        kd_mat_set(L, an->sim);
+        let P = kd_mat_new(dev, S, S);
+        kd_softmax_rows(P, L, 1.0 / cfg->tau);
+        let r = kd_mat_new(dev, S, 1); kd_mat_fill(r, 1.0 / S as float);
+        let r2 = kd_mat_new(dev, S, 1);
+        for it in 0..cfg->iters {
+            kd_gemm(r2, P, r, 1, 0, cfg->damping, 0.0, null);              // r2 = d * P^T r
+            kd_scale_add(r2, r2, 1.0, (1.0 - cfg->damping) / S as float);
+            kd_mat_copy(r, r2);
+        }
+        kd_dev_sync(dev);
+        kd_mat_get(r, an->tr);
+        kd_mat_free(P); kd_mat_free(r); kd_mat_free(r2);
+    }
+    kd_mat_free(L); kd_mat_free(R); kd_mat_free(Qm); kd_mat_free(X);
+    free(Q as *u8);
+    // min-max scale
+    {
+        var lo = 1.0e30; var hi = -1.0e30;
+        for i in 0..S { let v = an->tr[i] as float; if v < lo { lo = v; } if v > hi { hi = v; } }
+        let span = hi - lo;
+        for i in 0..S { an->tr[i] = span > 1.0e-9 ? ((an->tr[i] as float - lo) / span) as f32 : 0.5; }
+    }
+    an->cent = alloc(S * 4) as *f32; an->titl = alloc(S * 4) as *f32; an->qrel = alloc(S * 4) as *f32;
+    for i in 0..S { an->cent[i] = Rh[i * 3]; an->titl[i] = Rh[i * 3 + 1]; an->qrel[i] = Rh[i * 3 + 2]; }
+    free(Rh as *u8);
+
+    // ---- feature rows
+    an->F = alloc(S * KD_K * 4) as *f32;
+    an->heur = alloc(S * 4) as *f32; an->pm = alloc(S * 4) as *f32; an->score = alloc(S * 4) as *f32;
+    let total = doc->sents.n;
+    for i in 0..S {
+        let si = an->idx[i]; let s = doc->sents.p[si];
+        let sec = doc->sections.p[s.section];
+        let lc = kd_lower(s.text);
+        // digit ratio over whitespace words
+        var nd = 0; var nw = 0; var k = 0;
+        while lc[k] != 0 {
+            while lc[k] != 0 && kd_is_space(lc[k] as int) { k++; }
+            if lc[k] == 0 { break; }
+            var has_d = false; let a = k;
+            while lc[k] != 0 && !kd_is_space(lc[k] as int) { if kd_is_digit(lc[k] as int) { has_d = true; } k++; }
+            nw++; if has_d { nd++; }
+        }
+        let f = an->F + i * KD_K;
+        f[0] = total > 1 ? (1.0 - si as float / (total - 1) as float) as f32 : 1.0;
+        f[1] = si == 0 ? 1.0 : 0.0;
+        f[2] = si == sec.first ? 1.0 : 0.0;
+        f[3] = s.pos_in_block == 0 ? 1.0 : 0.0;
+        f[4] = (kd_imin(s.nwords, 50) as float / 50.0) as f32;
+        f[5] = (s.nwords >= 8 && s.nwords <= 35) ? 1.0 : 0.0;
+        f[6] = an->cent[i]; f[7] = an->titl[i];
+        f[8] = nw > 0 ? (nd as float / nw as float) as f32 : 0.0;
+        f[9] = kd_has_cue(lc) ? 1.0 : 0.0;
+        f[10] = s.emph != 0 ? 1.0 : 0.0;
+        f[11] = an->tr[i];
+        f[12] = s.kind == KD_K_LIST ? 1.0 : 0.0;
+        f[13] = s.kind == KD_K_QUOTE ? 1.0 : 0.0;
+        free(lc);
+        // hand-made salience: centrality and centroid first, then lead position, title overlap, cues, sensible length
+        var h = 0.34 * f[11] as float + 0.22 * f[6] as float + 0.14 * f[0] as float + 0.10 * f[7] as float
+              + 0.08 * f[9] as float + 0.06 * f[5] as float + 0.04 * f[2] as float + 0.02 * f[10] as float;
+        if f[1] > 0.5 { h += 0.06; }
+        if f[8] > 0.35 { h -= 0.08; }              // number-heavy lines (tables, dates) rarely summarise
+        an->heur[i] = kd_fclamp(h, 0.0, 1.0) as f32;
+        an->score[i] = an->heur[i];
+    }
+    return an;
+}

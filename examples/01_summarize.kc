@@ -1,0 +1,27 @@
+// 01_summarize -- summarize text and a file with the library API.
+//   kcs run -I deps/kgpu examples/01_summarize.kc
+import "../kdocai.kc";
+
+fn main() -> int {
+    let s = kd_new(KD_DEV_AUTO, null);                  // KGPU on a real GPU, host loops otherwise
+    if s == null { println("error:", kd_error()); return 1; }
+    println("device:", kd_dev_name(s->dev));
+
+    var cfg = kd_cfg_default();
+    cfg.nsent = 3; cfg.style = KD_STYLE_BULLETS; cfg.keywords = 5;
+    let r = kd_summarize_file(s, "corpus/solar.md", &cfg);
+    if r == null { println("error:", kd_error()); return 1; }
+    println(r->text);
+    println(kd_summary_stats(r));
+    kd_summary_free(r);
+
+    // raw text, focused on a question, rendered as JSON
+    cfg.format = KD_OUT_JSON; cfg.query = "what limits solar power?"; cfg.keywords = 0;
+    let t = kd_summarize_text(s, "note.txt",
+        "Solar farms only produce power when the sun shines. Batteries can store the energy for the evening. My cat sleeps all day long on the sofa. Grid storage is therefore the main limit for solar growth.",
+        KD_FMT_TXT, &cfg);
+    println(t->text);
+    kd_summary_free(t);
+    kd_free(s);
+    return 0;
+}

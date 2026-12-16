@@ -1,0 +1,223 @@
+//! kdai_compute -- the numeric backend.  Every matrix operation KDocAI needs exists twice: once on the GPU through KGPU
+//! and once as plain host loops.  `kd_dev_open` picks KGPU when a real device is present and the host loops otherwise,
+//! so the library runs (and gives the same answers) on machines without a GPU.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_util.kc";
+
+const KD_DEV_AUTO = 0;     // KGPU on a real GPU, host loops when only the KGPU CPU interpreter exists
+const KD_DEV_GPU = 1;      // always KGPU (a KGPU CPU interpreter counts)
+const KD_DEV_HOST = 2;     // never KGPU
+
+const KD_U_RELU = 1;
+const KD_U_SIGMOID = 2;
+const KD_U_SIGN = 3;
+const KD_U_SQRT = 4;
+const KD_U_SQUARE = 5;
+const KD_U_RECIP = 6;
+const KD_U_EXP = 7;
+const KD_U_TANH = 8;
+
+const KD_B_ADD = 1;
+const KD_B_SUB = 2;
+const KD_B_MUL = 3;
+const KD_B_DIV = 4;
+
+struct KdDev { ctx: *KgCtx, gpu: bool, name: *u8, ops: int }
+
+/// A row-major float matrix that lives on the device (buf) or on the host (h).
+struct KdMat { dev: *KdDev, r: int, c: int, n: int, b: *KgBuf, h: *f32 }
+
+fn kd_dev_open(pref: int) -> *KdDev {
+    let d = alloc(sizeof(KdDev)) as *KdDev;
+    d->gpu = false; d->ctx = null; d->ops = 0;
+    if pref != KD_DEV_HOST {
+        let ctx = kg_open_best();
+        if ctx != null {
+            let desc = kg_describe(ctx);
+            let is_cpu = strncmp(desc, "cpu:", 4) == 0;
+            if !is_cpu || pref == KD_DEV_GPU {
+                d->ctx = ctx; d->gpu = true; d->name = strdup(desc);
+                return d;
+            }
+            kg_close(ctx);
+        }
+    }
+    d->name = strdup("host (no GPU in use)");
+    return d;
+}
+fn kd_dev_close(d: *KdDev) {
+    if d == null { return; }
+    if d->ctx != null { kg_close(d->ctx); }
+    free(d->name); free(d as *u8);
+}
+fn kd_dev_sync(d: *KdDev) { if d->gpu { kg_sync(d->ctx); } }
+fn kd_dev_name(d: *KdDev) -> *u8 { return d->name; }
+
+fn kd_mat_new(d: *KdDev, r: int, c: int) -> *KdMat {
+    let m = alloc(sizeof(KdMat)) as *KdMat;
+    m->dev = d; m->r = r; m->c = c; m->n = r * c;
+    let n = kd_imax(m->n, 1);
+    if d->gpu { m->b = kg_buffer(d->ctx, n * 4); kg_fill_f32(d->ctx, m->b, n, 0.0); }
+    else { m->h = alloc(n * 4) as *f32; }
+    return m;
+}
+fn kd_mat_free(m: *KdMat) {
+    if m == null { return; }
+    if m->dev->gpu { kg_buffer_free(m->b); } else { free(m->h as *u8); }
+    free(m as *u8);
+}
+/// upload n = rows*cols floats from the host
+fn kd_mat_set(m: *KdMat, src: *f32) {
+    if m->n <= 0 { return; }
+    if m->dev->gpu { kg_write(m->b, 0, src as *u8, m->n * 4); } else { memcpy(m->h as *u8, src as *u8, m->n * 4); }
+}
+/// download into dst (rows*cols floats)
+fn kd_mat_get(m: *KdMat, dst: *f32) {
+    if m->n <= 0 { return; }
+    if m->dev->gpu { kg_read(m->b, 0, dst as *u8, m->n * 4); } else { memcpy(dst as *u8, m->h as *u8, m->n * 4); }
+}
+fn kd_mat_from(d: *KdDev, src: *f32, r: int, c: int) -> *KdMat { let m = kd_mat_new(d, r, c); kd_mat_set(m, src); return m; }
+fn kd_mat_fill(m: *KdMat, v: float) {
+    if m->n <= 0 { return; }
+    m->dev->ops++;
+    if m->dev->gpu { kg_fill_f32(m->dev->ctx, m->b, m->n, v); }
+    else { for i in 0..m->n { m->h[i] = v; } }
+}
+fn kd_mat_copy(dst: *KdMat, src: *KdMat) {
+    if src->n <= 0 { return; }
+    if dst->dev->gpu { kg_copy(dst->b, 0, src->b, 0, src->n * 4); } else { memcpy(dst->h as *u8, src->h as *u8, src->n * 4); }
+}
+/// a fresh host copy (caller frees with free())
+fn kd_mat_host(m: *KdMat) -> *f32 {
+    let p = alloc(kd_imax(m->n, 1) * 4) as *f32;
+    kd_mat_get(m, p); return p;
+}
+
+/// C = alpha * op(A) * op(B) + beta * C (+ bias row).  Shapes come from C (m x n) and A (k).
+fn kd_gemm(c: *KdMat, a: *KdMat, b: *KdMat, ta: int, tb: int, alpha: float, beta: float, bias: *KdMat) {
+    let m = c->r; let n = c->c;
+    let k = ta != 0 ? a->r : a->c;
+    c->dev->ops++;
+    if c->dev->gpu {
+        var g: KgGemm; kg_gemm_init(&g);
+        g.m = m; g.n = n; g.k = k; g.a = a->b; g.b = b->b; g.c = c->b; g.ta = ta; g.tb = tb; g.alpha = alpha; g.beta = beta;
+        if bias != null { g.bias = bias->b; }
+        kg_gemm(c->dev->ctx, &g);
+        return;
+    }
+    let ch = c->h; let ah = a->h; let bh = b->h;
+    let lda = ta != 0 ? m : k;            // row stride of A as stored
+    let ldb = tb != 0 ? k : n;
+    for i in 0..m {
+        let row = i * n;
+        for j in 0..n {
+            var base = 0.0;
+            if beta != 0.0 { base = beta * ch[row + j]; }
+            if bias != null { base += bias->h[j]; }
+            ch[row + j] = base;
+        }
+        for p in 0..k {
+            let av = ta != 0 ? ah[p * lda + i] : ah[i * lda + p];
+            if av == 0.0 { continue; }
+            let s = alpha * av;
+            if tb != 0 { for j in 0..n { ch[row + j] += s * bh[j * ldb + p]; } }
+            else { let br = p * ldb; for j in 0..n { ch[row + j] += s * bh[br + j]; } }
+        }
+    }
+}
+
+fn kd_unary(op: int, out: *KdMat, x: *KdMat) {
+    let n = x->n; if n <= 0 { return; }
+    out->dev->ops++;
+    if out->dev->gpu {
+        var gop = 0;
+        match (op) {
+            KD_U_RELU => { gop = OPU_RELU; }
+            KD_U_SIGMOID => { gop = OPU_SIGMOID; }
+            KD_U_SIGN => { gop = OPU_SIGN; }
+            KD_U_SQRT => { gop = OPU_SQRT; }
+            KD_U_SQUARE => { gop = OPU_SQUARE; }
+            KD_U_RECIP => { gop = OPU_RECIP; }
+            KD_U_EXP => { gop = OPU_EXP; }
+            _ => { gop = OPU_TANH; }
+        }
+        kg_unary_f32(out->dev->ctx, gop, out->b, x->b, n);
+        return;
+    }
+    let o = out->h; let h = x->h;
+    for i in 0..n {
+        let v = h[i];
+        var r = 0.0;
+        match (op) {
+            KD_U_RELU => { r = v > 0.0 ? v : 0.0; }
+            KD_U_SIGMOID => { r = 1.0 / (1.0 + exp(-v)); }
+            KD_U_SIGN => { r = v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0); }
+            KD_U_SQRT => { r = sqrt(v); }
+            KD_U_SQUARE => { r = v * v; }
+            KD_U_RECIP => { r = 1.0 / v; }
+            KD_U_EXP => { r = exp(v); }
+            _ => { let e2 = exp(2.0 * v); r = (e2 - 1.0) / (e2 + 1.0); }
+        }
+        o[i] = r;
+    }
+}
+
+fn kd_binary(op: int, out: *KdMat, x: *KdMat, y: *KdMat) {
+    let n = x->n; if n <= 0 { return; }
+    out->dev->ops++;
+    if out->dev->gpu { kg_binary_f32(out->dev->ctx, op, out->b, x->b, y->b, n); return; }   // KD_B_* equal OP_ADD..OP_DIV
+    let o = out->h; let a = x->h; let b = y->h;
+    for i in 0..n {
+        match (op) {
+            KD_B_ADD => { o[i] = a[i] + b[i]; }
+            KD_B_SUB => { o[i] = a[i] - b[i]; }
+            KD_B_MUL => { o[i] = a[i] * b[i]; }
+            _ => { o[i] = a[i] / b[i]; }
+        }
+    }
+}
+/// out = x * s + t
+fn kd_scale_add(out: *KdMat, x: *KdMat, s: float, t: float) {
+    let n = x->n; if n <= 0 { return; }
+    out->dev->ops++;
+    if out->dev->gpu { kg_scale_add_f32(out->dev->ctx, out->b, x->b, s, t, n); return; }
+    for i in 0..n { out->h[i] = x->h[i] * s + t; }
+}
+/// y += alpha * x
+fn kd_axpy(y: *KdMat, x: *KdMat, alpha: float) {
+    let n = x->n; if n <= 0 { return; }
+    y->dev->ops++;
+    if y->dev->gpu { kg_axpy_f32(y->dev->ctx, y->b, x->b, alpha, n); return; }
+    for i in 0..n { y->h[i] += alpha * x->h[i]; }
+}
+fn kd_sum(x: *KdMat) -> float {
+    if x->n <= 0 { return 0.0; }
+    x->dev->ops++;
+    if x->dev->gpu { return kg_sum_f32(x->dev->ctx, x->b, x->n); }
+    var s = 0.0; for i in 0..x->n { s += x->h[i]; } return s;
+}
+fn kd_dot(x: *KdMat, y: *KdMat) -> float {
+    if x->n <= 0 { return 0.0; }
+    x->dev->ops++;
+    if x->dev->gpu { return kg_dot_f32(x->dev->ctx, x->b, y->b, x->n); }
+    var s = 0.0; for i in 0..x->n { s += x->h[i] * y->h[i]; } return s;
+}
+/// out[1 x c] = column sums of x[r x c]
+fn kd_colsum(out: *KdMat, x: *KdMat) {
+    out->dev->ops++;
+    if x->dev->gpu { kg_reduce_axis_f32(x->dev->ctx, out->b, x->b, 1, x->r, x->c, RED_SUM); return; }
+    for j in 0..x->c { out->h[j] = 0.0; }
+    for i in 0..x->r { for j in 0..x->c { out->h[j] += x->h[i * x->c + j]; } }
+}
+/// row-wise softmax of x * scale
+fn kd_softmax_rows(out: *KdMat, x: *KdMat, scale: float) {
+    out->dev->ops++;
+    if x->dev->gpu { kg_softmax_ex_f32(x->dev->ctx, out->b, x->b, x->r, x->c, scale, 0, 0, 0); return; }
+    for i in 0..x->r {
+        var mx = -1.0e30; let o = i * x->c;
+        for j in 0..x->c { let v = x->h[o + j] * scale; if v > mx { mx = v; } }
+        var sum = 0.0;
+        for j in 0..x->c { let e = exp(x->h[o + j] * scale - mx); out->h[o + j] = e; sum += e; }
+        for j in 0..x->c { out->h[o + j] = out->h[o + j] / sum; }
+    }
+}

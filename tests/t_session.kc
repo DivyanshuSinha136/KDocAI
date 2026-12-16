@@ -1,0 +1,27 @@
+import "../src/kdai_session.kc";
+fn main() -> int {
+    let s = kd_new(KD_DEV_HOST, null);
+    let se = kd_sess_new("unit-test");
+    assert(kd_sess_add_file(se, "corpus/solar.md") == 0);
+    assert(kd_sess_add_file(se, "corpus/sleep.txt") == 1);
+    se->cur = 0; se->cfg.style = KD_STYLE_BULLETS; se->cfg.nsent = 3;
+    kd_sess_set_query(se, "storage and batteries");
+    let r = kd_sess_summarize(se, s, "summarize");
+    println(r->text);
+    assert(kd_sess_feedback(se, 1, true)); assert(kd_sess_feedback(se, 2, false));
+    assert(!kd_sess_feedback(se, 9, true));
+    let n = kd_sess_learn(se, s, 5, 0.01);
+    println("learned from", n, "trained:", kd_is_trained(s));
+    assert(kd_sess_save(se));
+    let l = kd_sess_load("unit-test");
+    assert(l != null);
+    assert(l->docs.n == 2 && l->turns.n == 1 && l->fb.n == 2 && l->cfg.nsent == 3 && l->cfg.style == 1);
+    assert(kd_eq(l->cfg.query, "storage and batteries"));
+    assert(kd_eq(l->docs.p[0].text, se->docs.p[0].text));
+    assert(l->last_ids.n == se->last_ids.n);
+    var names: Vec<*u8>; kd_sess_list(&names); println("sessions:", names.n, names.p[0]);
+    println(kd_sess_export(l));
+    assert(kd_sess_delete("unit-test"));
+    println("session ok");
+    return 0;
+}

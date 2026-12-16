@@ -1,0 +1,624 @@
+//! kdai_cli -- the command line: summarize, keywords, train, eval, repl (interactive sessions), session, model, info, bench.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_session.kc";
+
+// ------------------------------------------------------------------ colours
+var kd_color: bool;
+fn kd_paint(code: *u8, t: *u8) -> *u8 {
+    if !kd_color { return strdup(t); }
+    let s = sb_new(); sb_s(s, "\x1b["); sb_s(s, code); sb_c(s, 'm'); sb_s(s, t); sb_s(s, "\x1b[0m"); return sb_take(s);
+}
+fn c_bold(t: *u8) -> *u8 { return kd_paint("1", t); }
+fn c_dim(t: *u8) -> *u8 { return kd_paint("2", t); }
+fn c_cyan(t: *u8) -> *u8 { return kd_paint("36", t); }
+fn c_green(t: *u8) -> *u8 { return kd_paint("32", t); }
+fn c_yellow(t: *u8) -> *u8 { return kd_paint("33", t); }
+fn c_red(t: *u8) -> *u8 { return kd_paint("31", t); }
+fn kd_fail(msg: *u8) -> int { eprintln(kd_cat(c_red("error: "), msg)); return 1; }
+fn kd_usage_fail(msg: *u8) -> int { eprintln(kd_cat(c_red("error: "), msg)); eprintln("run `kdai help` for usage"); return 2; }
+
+// ------------------------------------------------------------------ options
+struct KdOpts {
+    pos: Vec<*u8>,
+    ratio: float, nsent: int, nwords: int, style: int, format: int, keywords: int, chunk: int,
+    lambda: float, weight: float, query: *u8,
+    set_ratio: bool, set_nsent: bool, set_nwords: bool, set_style: bool, set_format: bool, set_keywords: bool, set_chunk: bool,
+    set_lambda: bool, set_weight: bool, set_query: bool, set_section: bool, set_compress: bool, set_notitle: bool,
+    section: bool, compress: bool, notitle: bool,
+    model: *u8, device: int, session: *u8, out: *u8, stats: bool, color: int, verbose: bool,
+    epochs: int, batch: int, lr: float, dim: int, hidden: int, buckets: int, seed: int,
+    pseudo: bool, fresh: bool, sents: int
+}
+
+fn kd_to_int(t: *u8, ok: *bool) -> int {
+    if strlen(t) == 0 { *ok = false; return 0; }
+    var i = 0; if t[0] == '-' { i = 1; }
+    if t[i] == 0 { *ok = false; return 0; }
+    while t[i] != 0 { if !kd_is_digit(t[i] as int) { *ok = false; return 0; } i++; }
+    return kd_atoi(t);
+}
+fn kd_to_float(t: *u8, ok: *bool) -> float {
+    if strlen(t) == 0 { *ok = false; return 0.0; }
+    var i = 0; var dots = 0; if t[0] == '-' { i = 1; }
+    if t[i] == 0 { *ok = false; return 0.0; }
+    while t[i] != 0 { if t[i] == '.' { dots++; } else if !kd_is_digit(t[i] as int) { *ok = false; return 0.0; } i++; }
+    if dots > 1 { *ok = false; return 0.0; }
+    return kd_atof(t);
+}
+
+/// Parse args[from..].  Returns null on success or an error message.
+fn kd_parse_opts(args: *Vec<*u8>, from: int, o: *KdOpts) -> *u8 {
+    o->device = KD_DEV_AUTO; o->color = -1; o->epochs = 60; o->batch = 64; o->lr = 0.01; o->dim = KD_DEFAULT_D;
+    o->hidden = KD_DEFAULT_H; o->buckets = KD_DEFAULT_V; o->seed = 17;
+    var i = from;
+    while i < args->n {
+        let a = args->p[i];
+        if kd_eq(a, "--") { i++; while i < args->n { o->pos.push(args->p[i]); i++; } break; }
+        if a[0] != '-' || strlen(a) == 1 { o->pos.push(a); i++; continue; }
+        // --key=value
+        var key = strdup(a); var val: *u8 = null;
+        let eq = strstr(a, "=");
+        if eq > 0 && a[1] == '-' { key = kd_sub(a, 0, eq); val = a + eq + 1; }
+        let k = key;
+        var needs = true; var ok = true;
+        if kd_eq(k, "--no-title") { o->notitle = true; o->set_notitle = true; needs = false; }
+        else if kd_eq(k, "--by-section") || kd_eq(k, "-s") { o->section = true; o->set_section = true; needs = false; }
+        else if kd_eq(k, "--compress") || kd_eq(k, "-c") { o->compress = true; o->set_compress = true; needs = false; }
+        else if kd_eq(k, "--stats") { o->stats = true; needs = false; }
+        else if kd_eq(k, "--pseudo") { o->pseudo = true; needs = false; }
+        else if kd_eq(k, "--fresh") { o->fresh = true; needs = false; }
+        else if kd_eq(k, "--no-color") { o->color = 0; needs = false; }
+        else if kd_eq(k, "--color") { o->color = 1; needs = false; }
+        else if kd_eq(k, "-v") || kd_eq(k, "--verbose") { o->verbose = true; needs = false; }
+        if needs {
+            if val == null { if i + 1 >= args->n { return kd_cat3("option ", a, " needs a value"); } i++; val = args->p[i]; }
+            if kd_eq(k, "-r") || kd_eq(k, "--ratio") {
+                o->ratio = kd_to_float(val, &ok); if !ok || o->ratio <= 0.0 || o->ratio > 1.0 { return "ratio must be a number in (0, 1]"; }
+                o->set_ratio = true; o->nsent = 0; o->nwords = 0; o->set_nsent = true; o->set_nwords = true;
+            }
+            else if kd_eq(k, "-n") || kd_eq(k, "--sentences") {
+                o->nsent = kd_to_int(val, &ok); if !ok || o->nsent < 1 { return "sentences must be a positive integer"; }
+                o->set_nsent = true; o->nwords = 0; o->set_nwords = true;
+            }
+            else if kd_eq(k, "-w") || kd_eq(k, "--words") {
+                o->nwords = kd_to_int(val, &ok); if !ok || o->nwords < 5 { return "words must be an integer of at least 5"; }
+                o->set_nwords = true; o->nsent = 0; o->set_nsent = true;
+            }
+            else if kd_eq(k, "--style") { o->style = kd_style_parse(val); if o->style < 0 { return "style must be paragraph, bullets, numbered or tldr"; } o->set_style = true; }
+            else if kd_eq(k, "-f") || kd_eq(k, "--format") { o->format = kd_format_parse(val); if o->format < 0 { return "format must be text, md or json"; } o->set_format = true; }
+            else if kd_eq(k, "-k") || kd_eq(k, "--keywords") { o->keywords = kd_to_int(val, &ok); if !ok || o->keywords < 0 || o->keywords > 50 { return "keywords must be 0..50"; } o->set_keywords = true; }
+            else if kd_eq(k, "-q") || kd_eq(k, "--query") { o->query = val; o->set_query = true; }
+            else if kd_eq(k, "--lambda") { o->lambda = kd_to_float(val, &ok); if !ok || o->lambda < 0.0 || o->lambda > 1.0 { return "lambda must be in [0, 1]"; } o->set_lambda = true; }
+            else if kd_eq(k, "--weight") { o->weight = kd_to_float(val, &ok); if !ok || o->weight < 0.0 || o->weight > 1.0 { return "weight must be in [0, 1]"; } o->set_weight = true; }
+            else if kd_eq(k, "--chunk") { o->chunk = kd_to_int(val, &ok); if !ok || o->chunk < 8 || o->chunk > 4000 { return "chunk must be 8..4000"; } o->set_chunk = true; }
+            else if kd_eq(k, "-m") || kd_eq(k, "--model") { o->model = val; }
+            else if kd_eq(k, "-d") || kd_eq(k, "--device") {
+                if kd_eq(val, "auto") { o->device = KD_DEV_AUTO; } else if kd_eq(val, "gpu") { o->device = KD_DEV_GPU; }
+                else if kd_eq(val, "cpu") || kd_eq(val, "host") { o->device = KD_DEV_HOST; } else { return "device must be auto, gpu or cpu"; }
+            }
+            else if kd_eq(k, "--session") || kd_eq(k, "-S") { o->session = val; }
+            else if kd_eq(k, "-o") || kd_eq(k, "--out") { o->out = val; }
+            else if kd_eq(k, "--epochs") { o->epochs = kd_to_int(val, &ok); if !ok || o->epochs < 1 || o->epochs > 5000 { return "epochs must be 1..5000"; } }
+            else if kd_eq(k, "--batch") { o->batch = kd_to_int(val, &ok); if !ok || o->batch < 1 || o->batch > 4096 { return "batch must be 1..4096"; } }
+            else if kd_eq(k, "--lr") { o->lr = kd_to_float(val, &ok); if !ok || o->lr <= 0.0 || o->lr > 1.0 { return "lr must be in (0, 1]"; } }
+            else if kd_eq(k, "--dim") { o->dim = kd_to_int(val, &ok); if !ok || o->dim < 4 || o->dim > 512 { return "dim must be 4..512"; } }
+            else if kd_eq(k, "--hidden") { o->hidden = kd_to_int(val, &ok); if !ok || o->hidden < 4 || o->hidden > 1024 { return "hidden must be 4..1024"; } }
+            else if kd_eq(k, "--buckets") { o->buckets = kd_to_int(val, &ok); if !ok || o->buckets < 64 || o->buckets > 65536 { return "buckets must be 64..65536"; } }
+            else if kd_eq(k, "--seed") { o->seed = kd_to_int(val, &ok); if !ok { return "seed must be an integer"; } }
+            else if kd_eq(k, "--sents") { o->sents = kd_to_int(val, &ok); if !ok || o->sents < 10 { return "sents must be an integer >= 10"; } }
+            else { return kd_cat("unknown option ", a); }
+        }
+        i++;
+    }
+    return null;
+}
+
+fn kd_apply_opts(o: *KdOpts, c: *KdCfg) {
+    if o->set_ratio { c->ratio = o->ratio; }
+    if o->set_nsent { c->nsent = o->nsent; }
+    if o->set_nwords { c->nwords = o->nwords; }
+    if o->set_style { c->style = o->style; }
+    if o->set_format { c->format = o->format; }
+    if o->set_keywords { c->keywords = o->keywords; }
+    if o->set_chunk { c->chunk = o->chunk; }
+    if o->set_lambda { c->mmr_lambda = o->lambda; }
+    if o->set_weight { c->model_weight = o->weight; }
+    if o->set_section { c->by_section = o->section; }
+    if o->set_compress { c->compress = o->compress; }
+    if o->set_notitle { c->show_title = !o->notitle; }
+    if o->set_query { c->query = (o->query != null && strlen(o->query) > 0) ? strdup(o->query) : null; }
+}
+
+/// the model to use: --model, else $KDAI_MODEL, else the built-in untrained one
+fn kd_model_arg(o: *KdOpts) -> *u8 {
+    if o->model != null { return o->model; }
+    let e = kd_getenv("KDAI_MODEL");
+    if e != null && strlen(e) > 0 { return e; }
+    return null;
+}
+fn kd_open(o: *KdOpts) -> *KdSummarizer {
+    let s = kd_new(o->device, kd_model_arg(o));
+    return s;
+}
+
+// ------------------------------------------------------------------ help
+fn kd_help_main() {
+    println(c_bold("KDocAI (KDAI) 1.0.0"), "- a trainable document summarizer written in KingCobra, accelerated with KGPU");
+    println("");
+    println(c_bold("USAGE"));
+    println("  kdai <command> [options] [files]");
+    println("");
+    println(c_bold("COMMANDS"));
+    println("  summarize <file...>   summarize .txt / .md documents (default command; use - for standard input)");
+    println("  keywords <file...>    list the key terms of documents");
+    println("  repl                  interactive session: load, summarize, refine, give feedback, learn");
+    println("  train <dir|manifest>  train a model on documents with reference summaries (or --pseudo without)");
+    println("  eval <dir|manifest>   ROUGE scores of the heuristics and of a model on reference summaries");
+    println("  session <sub>         list | show NAME | delete NAME | export NAME [FILE]");
+    println("  model info <file>     describe a .kdm model file");
+    println("  info                  versions and the compute device in use");
+    println("  bench                 time the analysis on this machine");
+    println("  help [command]        this text, or help for one command");
+    println("");
+    println(c_bold("COMMON OPTIONS"));
+    println("  -r, --ratio R         keep this fraction of the sentences (default 0.2)");
+    println("  -n, --sentences N     keep exactly N sentences");
+    println("  -w, --words N         stop at about N words");
+    println("      --style S         paragraph | bullets | numbered | tldr");
+    println("  -f, --format F        text | md | json");
+    println("  -q, --query TEXT      focus the summary on a question or topic");
+    println("  -s, --by-section      spread the budget over the document's headings");
+    println("  -c, --compress        drop filler words and parentheticals");
+    println("  -k, --keywords N      also list N key terms");
+    println("  -m, --model FILE      use a trained model (or set $KDAI_MODEL)");
+    println("  -d, --device D        auto | gpu | cpu  (auto = KGPU when a GPU exists, else CPU loops)");
+    println("  -S, --session NAME    record the work in a persistent session");
+    println("  -o, --out FILE        write the result to FILE");
+    println("      --stats           print a one-line statistics report");
+    println("      --no-color        plain output");
+    println("");
+    println("Examples:");
+    println("  kdai report.md -r 0.15 --style bullets -k 6");
+    println("  kdai notes.txt -n 3 -q \"budget risks\" --stats");
+    println("  kdai train corpus -o my.kdm --epochs 80 && kdai paper.md -m my.kdm");
+    println("  kdai repl --session thesis");
+    println("");
+    println("Author:", KDAI_AUTHOR, "|", KDAI_GITHUB, "| License:", KDAI_LICENSE);
+}
+
+// ------------------------------------------------------------------ summarize / keywords
+fn kd_emit(o: *KdOpts, text: *u8) -> bool {
+    if o->out != null { if !kd_write_text(o->out, text) { return false; } return true; }
+    print_raw(text);
+    return true;
+}
+fn print_raw(t: *u8) { let n = strlen(t); if n > 0 && t[n - 1] == 10 { let c = kd_sub(t, 0, n - 1); println(c); free(c); } else { println(t); } }
+
+fn kd_read_doc_arg(path: *u8) -> *KdDoc {
+    if kd_eq(path, "-") {
+        let t = kd_read_stdin();
+        let d = kd_doc_from_text("stdin", t, KD_FMT_TXT);
+        free(t); return d;
+    }
+    return kd_doc_load(path);
+}
+
+fn kd_cmd_summarize(o: *KdOpts) -> int {
+    if o->pos.n == 0 { return kd_usage_fail("summarize needs at least one file (use - for standard input)"); }
+    let s = kd_open(o);
+    if s == null { return kd_fail(kd_error()); }
+    var cfg = s->cfg;
+    var sess: *KdSession = null;
+    if o->session != null {
+        if !kd_sess_name_ok(o->session) { return kd_fail("session names use letters, digits, - _ . only"); }
+        sess = kd_sess_load(o->session);
+        if sess == null { sess = kd_sess_new(o->session); }
+        kd_apply_opts(o, &sess->cfg);
+        cfg = sess->cfg;
+    } else { kd_apply_opts(o, &cfg); }
+    cfg.device = o->device;
+    let multi = o->pos.n > 1;
+    let out = sb_new();
+    var failures = 0;
+    for i in 0..o->pos.n {
+        let path = o->pos.p[i];
+        var r: *KdSummary = null;
+        if sess != null {
+            var idx = -1;
+            if kd_eq(path, "-") { let t = kd_read_stdin(); idx = kd_sess_add_text(sess, "stdin", "", t, KD_FMT_TXT); free(t); }
+            else { idx = kd_sess_add_file(sess, path); }
+            if idx < 0 { eprintln(kd_cat(c_red("error: "), kd_error())); failures++; continue; }
+            sess->cfg.device = o->device;
+            r = kd_sess_summarize(sess, s, kd_cat("summarize ", path));
+            if r != null { r->own_doc = false; }
+        } else {
+            let d = kd_read_doc_arg(path);
+            if d == null { eprintln(kd_cat(c_red("error: "), kd_error())); failures++; continue; }
+            r = kd_summarize(s, d, &cfg);
+            r->own_doc = true;
+        }
+        if r == null { eprintln(kd_cat(c_red("error: "), kd_error())); failures++; continue; }
+        if multi { sb_s(out, "==> "); sb_s(out, path); sb_s(out, " <==\n"); }
+        sb_s(out, r->text);
+        if multi && cfg.format != KD_OUT_JSON { sb_c(out, '\n'); }
+        if o->stats {
+            let st = kd_summary_stats(r);
+            if cfg.format == KD_OUT_JSON { eprintln(st); } else { sb_s(out, c_dim(st)); sb_c(out, '\n'); }
+        }
+        kd_summary_free(r);
+    }
+    if out->len > 0 { if !kd_emit(o, out->p) { return kd_fail(kd_error()); } }
+    if sess != null { if !kd_sess_save(sess) { eprintln(c_yellow("warning: could not save the session")); } else if o->verbose { eprintln(kd_cat("session saved: ", sess->name)); } }
+    return failures > 0 ? 1 : 0;
+}
+
+fn kd_cmd_keywords(o: *KdOpts) -> int {
+    if o->pos.n == 0 { return kd_usage_fail("keywords needs at least one file"); }
+    let n = o->set_keywords && o->keywords > 0 ? o->keywords : 10;
+    var bad = 0;
+    for i in 0..o->pos.n {
+        let d = kd_read_doc_arg(o->pos.p[i]);
+        if d == null { eprintln(kd_cat(c_red("error: "), kd_error())); bad++; continue; }
+        var kw: Vec<*u8>; kd_keywords(d, n, &kw);
+        let sb = sb_new();
+        if o->pos.n > 1 { sb_s(sb, o->pos.p[i]); sb_s(sb, ": "); }
+        for j in 0..kw.n { if j > 0 { sb_s(sb, ", "); } sb_s(sb, kw.p[j]); }
+        println(sb_take(sb));
+        kd_free_strings(&kw); kd_doc_free(d);
+    }
+    return bad > 0 ? 1 : 0;
+}
+
+// ------------------------------------------------------------------ train / eval
+fn kd_load_eval_set(path: *u8, docs: *Vec<*KdDoc>, refs: *Vec<*u8>) -> int {
+    var pairs: Vec<KdPair>;
+    if kd_collect_pairs(path, &pairs, false) <= 0 { return 0; }
+    for i in 0..pairs.n {
+        let d = kd_doc_load(pairs.p[i].doc); if d == null { continue; }
+        var n = 0; let r = kd_read_file(pairs.p[i].ref, &n); if r == null { kd_doc_free(d); continue; }
+        docs->push(d); refs->push(r);
+    }
+    return docs->n;
+}
+
+fn kd_cmd_train(o: *KdOpts) -> int {
+    if o->pos.n != 1 { return kd_usage_fail("train needs one directory or manifest"); }
+    let s = kd_open(o);
+    if s == null { return kd_fail(kd_error()); }
+    var pairs: Vec<KdPair>;
+    let np = kd_collect_pairs(o->pos.p[0], &pairs, o->pseudo);
+    if np < 0 { return kd_fail(kd_error()); }
+    if np == 0 { return kd_fail(o->pseudo ? "no .txt / .md documents found" : "no document / reference pairs found (name.md + name.summary.txt)"); }
+    var tc = kd_train_defaults();
+    tc.epochs = o->epochs; tc.batch = o->batch; tc.lr = o->lr; tc.V = o->buckets; tc.D = o->dim; tc.H = o->hidden;
+    tc.seed = o->seed; tc.pseudo = o->pseudo; tc.fresh = o->fresh; tc.verbose = true; tc.patience = kd_imax(8, o->epochs / 5);
+    println(c_bold("KDocAI training"), "| ", np, "documents |", "device:", kd_dev_name(s->dev), kd_is_trained(s) && !o->fresh ? "| continuing from the given model" : "| new model");
+    var res: KdTrainResult;
+    if !kd_train(s, &pairs, &tc, &res) { return kd_fail(kd_error()); }
+    let outp = o->out != null ? o->out : "kdai-model.kdm";
+    kd_model_set_name(s->model, kd_stem(outp));
+    if !kd_model_save(s->model, outp) { return kd_fail(kd_error()); }
+    println("");
+    println(c_green("trained"), "in", kd_fx(res.secs, 1), "s |", res.epochs, "epochs (best", res.best_epoch, ") |", res.sents, "sentences from", res.docs, "documents");
+    if res.base_r1 > 0.0 || res.final_r1 > 0.0 {
+        println("ROUGE-1 F1 on", res.on_train ? "the training documents" : "held-out documents", ": heuristics", kd_fx(res.base_r1, 3), "->", kd_fx(res.final_r1, 3));
+        if res.on_train { println(c_dim("  (too few documents for a validation split: this number measures fit, not generalisation)")); }
+    }
+    println("saved", outp);
+    return 0;
+}
+
+fn kd_cmd_eval(o: *KdOpts) -> int {
+    if o->pos.n != 1 { return kd_usage_fail("eval needs one directory or manifest"); }
+    var docs: Vec<*KdDoc>; var refs: Vec<*u8>;
+    if kd_load_eval_set(o->pos.p[0], &docs, &refs) == 0 { return kd_fail("no document / reference pairs found"); }
+    let base = kd_new(o->device, null);
+    var cfg = base->cfg; kd_apply_opts(o, &cfg);
+    println(c_bold("KDocAI evaluation"), "|", docs.n, "documents | summaries as long as each reference | device:", kd_dev_name(base->dev));
+    println(kd_padr("system", 28), kd_padl("ROUGE-1", 9), kd_padl("ROUGE-2", 9), kd_padl("ROUGE-L", 9));
+    let e0 = kd_eval(base, &docs, &refs, &cfg);
+    println(kd_padr("heuristics (TextRank+features)", 28), kd_padl(kd_fx(e0.r1, 4), 9), kd_padl(kd_fx(e0.r2, 4), 9), kd_padl(kd_fx(e0.rl, 4), 9));
+    // lead baseline: the first sentences up to the reference length
+    var l1 = 0.0; var l2 = 0.0; var ll = 0.0;
+    for i in 0..docs.n {
+        let w = kd_count_words(refs.p[i]); let sb = sb_new(); var cnt = 0;
+        for k in 0..docs.p[i]->sents.n { if cnt >= w { break; } sb_s(sb, docs.p[i]->sents.p[k].text); sb_c(sb, ' '); cnt += docs.p[i]->sents.p[k].nwords; }
+        let j = kd_rouge(sb->p, refs.p[i]); l1 += j.r1; l2 += j.r2; ll += j.rl;
+    }
+    let nd = docs.n as float;
+    println(kd_padr("lead (first sentences)", 28), kd_padl(kd_fx(l1 / nd, 4), 9), kd_padl(kd_fx(l2 / nd, 4), 9), kd_padl(kd_fx(ll / nd, 4), 9));
+    let mp = kd_model_arg(o);
+    if mp != null {
+        let ms = kd_new(o->device, mp);
+        if ms == null { return kd_fail(kd_error()); }
+        let e1 = kd_eval(ms, &docs, &refs, &cfg);
+        println(kd_padr(kd_cat("model ", ms->model->name), 28), kd_padl(kd_fx(e1.r1, 4), 9), kd_padl(kd_fx(e1.r2, 4), 9), kd_padl(kd_fx(e1.rl, 4), 9));
+    } else { println(c_dim("(pass --model FILE to compare a trained model)")); }
+    return 0;
+}
+
+// ------------------------------------------------------------------ info / model / bench / session
+fn kd_cmd_info(o: *KdOpts) -> int {
+    let dev = kd_dev_open(o->device);
+    println(c_bold("KDocAI"), KDAI_VERSION, kd_cat3("(", KDAI_SHORT, ")"), "by", KDAI_AUTHOR, "|", KDAI_LICENSE);
+    println("language : KingCobra 2.10.2");
+    println("GPU lib  : KGPU", KGPU_VERSION);
+    println("device   :", kd_dev_name(dev), dev->gpu ? "(KGPU kernels)" : "(host loops)");
+    let h = kd_home(); println("home     :", h); free(h);
+    let m = kd_getenv("KDAI_MODEL"); println("model    :", m != null && strlen(m) > 0 ? m : "built-in (untrained heuristics); train one with `kdai train`");
+    kd_dev_close(dev);
+    return 0;
+}
+
+fn kd_cmd_model(o: *KdOpts) -> int {
+    if o->pos.n != 2 || !kd_eq(o->pos.p[0], "info") { return kd_usage_fail("usage: kdai model info FILE"); }
+    let m = kd_model_load(o->pos.p[1]);
+    if m == null { return kd_fail(kd_error()); }
+    println(kd_model_describe(m));
+    return 0;
+}
+
+fn kd_cmd_bench(o: *KdOpts) -> int {
+    let n = o->sents > 0 ? o->sents : 400;
+    var words: Vec<*u8>;
+    let pool = "solar grid battery storage cost energy market policy farm soil water river ocean plastic study result model data sleep memory health coffee trade city bike transit budget bank profit growth risk climate forest school music game chess planet rover orbit signal network system report";
+    var a = 0; let pl = strlen(pool);
+    for i in 0..pl + 1 { if i == pl || pool[i] == ' ' { words.push(kd_sub(pool, a, i)); a = i + 1; } }
+    var rng: KdRng; rng.seed(3);
+    let sb = sb_new();
+    for i in 0..n { let cnt = 12 + rng.below(10); for k in 0..cnt { let w = words.p[rng.below(words.n)]; if k == 0 { sb_c(sb, kd_lc(w[0] as int) - 32); sb_s(sb, w + 1); } else { sb_s(sb, w); } sb_c(sb, ' '); } sb_s(sb, "ends here. "); if i % 8 == 7 { sb_s(sb, "\n\n"); } }
+    let d = kd_doc_from_text("bench.txt", sb->p, KD_FMT_TXT);
+    var cfg = kd_cfg_default(); cfg.chunk = 4000;
+    println(c_bold("KDocAI benchmark"), "|", d->sents.n, "sentences");
+    for pass in 0..2 {
+        let dev = kd_dev_open(pass == 0 ? KD_DEV_HOST : o->device == KD_DEV_HOST ? KD_DEV_HOST : KD_DEV_GPU);
+        if pass == 1 && !dev->gpu { println(kd_padr("kgpu", 10), "skipped (--device cpu)"); kd_dev_close(dev); continue; }
+        let t0 = kd_now();
+        let an = kd_analyze(dev, d, 0, d->sents.n, KD_DEFAULT_V, &cfg);
+        let dt = kd_now() - t0;
+        println(kd_padr(pass == 0 ? "host" : "kgpu", 10), kd_padl(kd_fx(dt, 3), 8), "s", kd_padl(kd_fx(an->S as float / (dt > 0.0001 ? dt : 0.0001), 0), 8), "sentences/s |", kd_dev_name(dev));
+        kd_an_free(an); kd_dev_close(dev);
+    }
+    return 0;
+}
+
+fn kd_cmd_session(o: *KdOpts) -> int {
+    if o->pos.n == 0 { return kd_usage_fail("usage: kdai session list | show NAME | delete NAME | export NAME [FILE]"); }
+    let sub = o->pos.p[0];
+    if kd_eq(sub, "list") {
+        var names: Vec<*u8>; kd_sess_list(&names);
+        if names.n == 0 { println("no saved sessions"); return 0; }
+        for i in 0..names.n {
+            let s = kd_sess_load(names.p[i]);
+            if s == null { println(names.p[i], c_red("(unreadable)")); continue; }
+            println(kd_padr(names.p[i], 24), s->docs.n, "docs |", s->turns.n, "summaries |", s->fb.n, "judgements");
+            kd_sess_free(s);
+        }
+        return 0;
+    }
+    if o->pos.n < 2 { return kd_usage_fail("this session command needs a NAME"); }
+    let name = o->pos.p[1];
+    if kd_eq(sub, "delete") { if kd_sess_delete(name) { println("deleted", name); return 0; } return kd_fail("no such session"); }
+    let s = kd_sess_load(name);
+    if s == null { return kd_fail(kd_error()); }
+    if kd_eq(sub, "show") {
+        println(c_bold(s->name), "| model:", strlen(s->model) > 0 ? s->model : "built-in");
+        for i in 0..s->docs.n { println(i == s->cur ? "*" : " ", i + 1, s->docs.p[i].name, "(", kd_count_words(s->docs.p[i].text), "words )"); }
+        for i in 0..s->turns.n { println("  turn", i + 1, "|", s->turns.p[i].cmd); }
+        println("  feedback:", s->fb.n, "judgements");
+        return 0;
+    }
+    if kd_eq(sub, "export") {
+        let t = kd_sess_export(s);
+        if o->pos.n > 2 { if !kd_write_text(o->pos.p[2], t) { return kd_fail(kd_error()); } println("wrote", o->pos.p[2]); } else { print_raw(t); }
+        return 0;
+    }
+    return kd_usage_fail("unknown session command");
+}
+
+// ------------------------------------------------------------------ interactive session
+fn kd_repl_help() {
+    println(c_bold("Commands"), "(a leading ':' or '/' is optional)");
+    println("  load FILE            add a .txt / .md document (a bare path also works)");
+    println("  paste                type or paste a document, finish with a line containing only .");
+    println("  docs | use N         list the documents / choose the current one");
+    println("  sum [N]              summarize the current document (N sentences)");
+    println("  more | shorter       longer / shorter summary of the same document");
+    println("  ask QUESTION         summary focused on the question (any other text does this too)");
+    println("  focus TEXT | unfocus set / clear a standing focus");
+    println("  style S | format F   paragraph|bullets|numbered|tldr , text|md|json");
+    println("  set KEY VALUE        ratio, words, sentences, lambda, weight, keywords, compress, section");
+    println("  keywords [N]         key terms of the current document");
+    println("  like N... | dislike N...   judge sentences of the last summary by number");
+    println("  learn                fine-tune the model on your judgements");
+    println("  model FILE | savemodel FILE   load / save a model");
+    println("  history | show       past summaries | the last one again");
+    println("  save | export FILE   save the session | write a Markdown transcript");
+    println("  help | quit");
+}
+
+fn kd_repl_show(r: *KdSummary, sess: *KdSession) {
+    let doc = r->doc;
+    if r->ids.n == 0 { println(c_yellow("nothing to summarise: no sentence is long enough")); return; }
+    println(c_cyan(kd_cat3("== ", doc->title, " ==")));
+    for i in 0..r->ids.n {
+        let tag = kd_cat3("[", itoa(i + 1), "]");
+        println(c_dim(tag), r->texts.p[i]);
+    }
+    if r->keywords.n > 0 { let k = sb_new(); for i in 0..r->keywords.n { if i > 0 { sb_s(k, ", "); } sb_s(k, r->keywords.p[i]); } println(c_bold("keywords:"), sb_take(k)); }
+    println(c_dim(kd_summary_stats(r)));
+}
+
+fn kd_cmd_repl(o: *KdOpts) -> int {
+    let sm = kd_open(o);
+    if sm == null { return kd_fail(kd_error()); }
+    kd_color = kd_color;
+    var sess: *KdSession = null;
+    if o->session != null {
+        if !kd_sess_name_ok(o->session) { return kd_fail("session names use letters, digits, - _ . only"); }
+        sess = kd_sess_load(o->session);
+        if sess != null { println(c_green("resumed session"), sess->name, "|", sess->docs.n, "documents,", sess->turns.n, "summaries"); }
+        else { sess = kd_sess_new(o->session); println("new session", sess->name); }
+    } else {
+        sess = kd_sess_new(kd_cat("session-", itoa(kd_epoch())));
+        println("new session", sess->name, c_dim("(use --session NAME to choose the name)"));
+    }
+    kd_apply_opts(o, &sess->cfg);
+    if strlen(sess->model) > 0 && o->model == null && kd_file_exists(sess->model) {
+        let m = kd_model_load(sess->model);
+        if m != null { kd_set_model(sm, m); println("model:", sess->model); }
+    }
+    for i in 0..o->pos.n { if kd_sess_add_file(sess, o->pos.p[i]) < 0 { println(c_red("error:"), kd_error()); } else { println("loaded", o->pos.p[i]); } }
+    println(c_bold("KDocAI"), KDAI_VERSION, "| device:", kd_dev_name(sm->dev), "| model:", sm->model->name, kd_is_trained(sm) ? "(trained)" : "(untrained, heuristics)", "| type help");
+    var last: *KdSummary = null;
+    loop {
+        let raw = input(kd_color ? "\x1b[1mkdai>\x1b[0m " : "kdai> ");
+        if raw == null { println(""); break; }
+        var line = kd_trim(raw);
+        if strlen(line) == 0 { continue; }
+        if line[0] == ':' || line[0] == '/' { line = kd_trim(line + 1); }
+        // split the verb from the rest
+        var sp = strstr(line, " ");
+        let verb = sp < 0 ? strdup(line) : kd_sub(line, 0, sp);
+        let rest = sp < 0 ? strdup("") : kd_trim(line + sp + 1);
+        let lv = kd_lower(verb);
+        var run = false; var cmd = "summarize";
+        if kd_eq(lv, "quit") || kd_eq(lv, "exit") || kd_eq(lv, "q") { break; }
+        else if kd_eq(lv, "help") || kd_eq(lv, "?") || kd_eq(lv, "h") { kd_repl_help(); }
+        else if kd_eq(lv, "load") || kd_eq(lv, "add") {
+            if strlen(rest) == 0 { println("usage: load FILE"); }
+            else if kd_sess_add_file(sess, rest) < 0 { println(c_red("error:"), kd_error()); }
+            else { println("loaded", rest, "as document", sess->cur + 1); run = true; cmd = "load + summarize"; }
+        }
+        else if kd_eq(lv, "paste") {
+            let b = sb_new(); println("paste text, finish with a line containing only .");
+            loop { let l = input(""); if l == null || kd_eq(l, ".") { break; } sb_s(b, l); sb_c(b, '\n'); }
+            let nm = kd_cat("pasted-", itoa(sess->docs.n + 1));
+            let isMd = strstr(b->p, "\n#") >= 0 || b->p[0] == '#';
+            kd_sess_add_text(sess, nm, "", b->p, isMd ? KD_FMT_MD : KD_FMT_TXT); println("added", nm); run = true; cmd = "paste + summarize";
+        }
+        else if kd_eq(lv, "docs") { for i in 0..sess->docs.n { println(i == sess->cur ? "*" : " ", i + 1, sess->docs.p[i].name, "(", kd_count_words(sess->docs.p[i].text), "words )"); } if sess->docs.n == 0 { println("no documents yet"); } }
+        else if kd_eq(lv, "use") { var ok = true; let n = kd_to_int(rest, &ok); if !ok || n < 1 || n > sess->docs.n { println("usage: use N  (1 ..", sess->docs.n, ")"); } else { sess->cur = n - 1; println("current:", sess->docs.p[sess->cur].name); } }
+        else if kd_eq(lv, "sum") || kd_eq(lv, "summarize") || kd_eq(lv, "s") {
+            if strlen(rest) > 0 { var ok = true; let n = kd_to_int(rest, &ok); if ok && n > 0 { sess->cfg.nsent = n; sess->cfg.nwords = 0; } else { println("usage: sum [N]"); continue; } }
+            run = true;
+        }
+        else if kd_eq(lv, "more") || kd_eq(lv, "shorter") || kd_eq(lv, "less") {
+            let more = kd_eq(lv, "more");
+            if sess->cfg.nwords > 0 { sess->cfg.nwords = kd_imax(10, more ? sess->cfg.nwords * 3 / 2 : sess->cfg.nwords * 2 / 3); }
+            else { let base = sess->last_ids.n > 0 ? sess->last_ids.n : 3; sess->cfg.nsent = kd_imax(1, more ? base + 2 : base - 2); }
+            run = true; cmd = lv;
+        }
+        else if kd_eq(lv, "ask") { if strlen(rest) == 0 { println("usage: ask QUESTION"); } else { let old = sess->cfg.query == null ? null : strdup(sess->cfg.query); kd_sess_set_query(sess, rest); run = true; cmd = kd_cat("ask: ", rest);
+            let r = kd_sess_summarize(sess, sm, cmd); if r != null { kd_summary_free(last); last = r; kd_repl_show(r, sess); } else { println(c_red("error:"), kd_error()); }
+            kd_sess_set_query(sess, old); run = false; } }
+        else if kd_eq(lv, "focus") { kd_sess_set_query(sess, rest); println(strlen(rest) > 0 ? "focus set" : "focus cleared"); run = strlen(rest) > 0; cmd = "focus"; }
+        else if kd_eq(lv, "unfocus") { kd_sess_set_query(sess, null); println("focus cleared"); }
+        else if kd_eq(lv, "style") { let v = kd_style_parse(rest); if v < 0 { println("style: paragraph | bullets | numbered | tldr"); } else { sess->cfg.style = v; println("style:", rest, c_dim("(applies to exports and `show`)")); } }
+        else if kd_eq(lv, "format") { let v = kd_format_parse(rest); if v < 0 { println("format: text | md | json"); } else { sess->cfg.format = v; println("format:", rest); } }
+        else if kd_eq(lv, "set") {
+            var sp2 = strstr(rest, " "); let key = sp2 < 0 ? strdup(rest) : kd_sub(rest, 0, sp2); let val = sp2 < 0 ? "" : kd_trim(rest + sp2 + 1); var ok = true;
+            if kd_eq(key, "ratio") { let v = kd_to_float(val, &ok); if ok && v > 0.0 && v <= 1.0 { sess->cfg.ratio = v; sess->cfg.nsent = 0; sess->cfg.nwords = 0; } else { println("ratio in (0,1]"); } }
+            else if kd_eq(key, "words") { let v = kd_to_int(val, &ok); if ok && v >= 5 { sess->cfg.nwords = v; sess->cfg.nsent = 0; } else { println("words >= 5"); } }
+            else if kd_eq(key, "sentences") { let v = kd_to_int(val, &ok); if ok && v >= 1 { sess->cfg.nsent = v; sess->cfg.nwords = 0; } else { println("sentences >= 1"); } }
+            else if kd_eq(key, "lambda") { let v = kd_to_float(val, &ok); if ok && v >= 0.0 && v <= 1.0 { sess->cfg.mmr_lambda = v; } else { println("lambda in [0,1]"); } }
+            else if kd_eq(key, "weight") { let v = kd_to_float(val, &ok); if ok && v >= 0.0 && v <= 1.0 { sess->cfg.model_weight = v; } else { println("weight in [0,1]"); } }
+            else if kd_eq(key, "keywords") { let v = kd_to_int(val, &ok); if ok && v >= 0 && v <= 50 { sess->cfg.keywords = v; } else { println("keywords 0..50"); } }
+            else if kd_eq(key, "compress") { sess->cfg.compress = kd_eq(val, "on") || kd_eq(val, "1") || kd_eq(val, "true"); }
+            else if kd_eq(key, "section") { sess->cfg.by_section = kd_eq(val, "on") || kd_eq(val, "1") || kd_eq(val, "true"); }
+            else { println("keys: ratio words sentences lambda weight keywords compress section"); }
+        }
+        else if kd_eq(lv, "keywords") {
+            let d = kd_sess_doc(sess, sess->cur);
+            if d == null { println("load a document first"); } else {
+                var ok = true; var n = strlen(rest) > 0 ? kd_to_int(rest, &ok) : 10; if !ok || n < 1 { n = 10; }
+                var kw: Vec<*u8>; kd_keywords(d, n, &kw); let b = sb_new(); for i in 0..kw.n { if i > 0 { sb_s(b, ", "); } sb_s(b, kw.p[i]); } println(sb_take(b)); kd_free_strings(&kw);
+            }
+        }
+        else if kd_eq(lv, "like") || kd_eq(lv, "dislike") {
+            let like = kd_eq(lv, "like");
+            if strlen(rest) == 0 { println("usage:", lv, "N [N...]"); }
+            var a = 0; var cnt = 0; let rl = strlen(rest);
+            for i in 0..rl + 1 {
+                if i == rl || rest[i] == ' ' {
+                    if i > a { var ok = true; let n = kd_to_int(kd_sub(rest, a, i), &ok); if ok && kd_sess_feedback(sess, n, like) { cnt++; } else { println(c_red("error:"), ok ? kd_error() : "numbers only"); } }
+                    a = i + 1;
+                }
+            }
+            if cnt > 0 { println("noted", cnt, "judgement(s); `learn` applies them,", sess->fb.n, "in total"); }
+        }
+        else if kd_eq(lv, "learn") {
+            let n = kd_sess_learn(sess, sm, 40, 0.01);
+            if n < 0 { println(c_red("error:"), kd_error()); } else { println(c_green("model updated"), "from", n, "judgements; summaries now reflect them. `savemodel FILE` keeps the model."); run = true; cmd = "after learning"; }
+        }
+        else if kd_eq(lv, "model") {
+            let m = kd_model_load(rest);
+            if m == null { println(c_red("error:"), kd_error()); } else { kd_set_model(sm, m); free(sess->model); sess->model = strdup(rest); sess->dirty = true; println("model:", kd_model_describe(m)); }
+        }
+        else if kd_eq(lv, "savemodel") {
+            if strlen(rest) == 0 { println("usage: savemodel FILE"); }
+            else if kd_model_save(sm->model, rest) { free(sess->model); sess->model = strdup(rest); sess->dirty = true; println("saved", rest); } else { println(c_red("error:"), kd_error()); }
+        }
+        else if kd_eq(lv, "history") { for i in 0..sess->turns.n { println(kd_padl(itoa(i + 1), 3), sess->turns.p[i].cmd, c_dim(kd_cat3("| ", sess->docs.p[sess->turns.p[i].doc].name, "")) ); } if sess->turns.n == 0 { println("no summaries yet"); } }
+        else if kd_eq(lv, "show") { if last != null { kd_render(last, &sess->cfg); println(last->text); } else { println("nothing yet"); } }
+        else if kd_eq(lv, "save") { if kd_sess_save(sess) { println("saved session", sess->name); } else { println(c_red("error:"), kd_error()); } }
+        else if kd_eq(lv, "export") {
+            let t = kd_sess_export(sess);
+            if strlen(rest) == 0 { print_raw(t); } else if kd_write_text(rest, t) { println("wrote", rest); } else { println(c_red("error:"), kd_error()); }
+        }
+        else if kd_file_exists(line) { if kd_sess_add_file(sess, line) < 0 { println(c_red("error:"), kd_error()); } else { println("loaded", line); run = true; cmd = "load + summarize"; } }
+        else if sess->docs.n == 0 { println("load a document first (load FILE), or type help"); }
+        else {
+            // anything else is a question about the current document
+            let old = sess->cfg.query == null ? null : strdup(sess->cfg.query);
+            kd_sess_set_query(sess, line);
+            let r = kd_sess_summarize(sess, sm, kd_cat("ask: ", line));
+            if r != null { kd_summary_free(last); last = r; kd_repl_show(r, sess); } else { println(c_red("error:"), kd_error()); }
+            kd_sess_set_query(sess, old);
+        }
+        if run {
+            let r = kd_sess_summarize(sess, sm, cmd);
+            if r == null { println(c_red("error:"), kd_error()); } else { kd_summary_free(last); last = r; kd_repl_show(r, sess); }
+        }
+    }
+    if sess->docs.n > 0 || sess->turns.n > 0 {
+        if kd_sess_save(sess) { println("session saved:", sess->name, c_dim(kd_cat3("(resume with: kdai repl --session ", sess->name, ")"))); }
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ entry
+fn kd_main(argc: int, argv: **u8) -> int {
+    var args: Vec<*u8>;
+    for i in 1..argc { args.push(argv[i]); }
+    if args.n == 0 { kd_help_main(); return 0; }
+    let first = args.p[0];
+    var cmd = first; var from = 1;
+    let known = "summarize sum keywords repl train eval session model info bench version help";
+    var is_cmd = false;
+    { var a = 0; let kl = strlen(known); for i in 0..kl + 1 { if i == kl || known[i] == ' ' { let w = kd_sub(known, a, i); if kd_eq(w, first) { is_cmd = true; } free(w); a = i + 1; } } }
+    if !is_cmd && (first[0] == '-' && strlen(first) > 1 && !kd_eq(first, "-")) {
+        if kd_eq(first, "--help") || kd_eq(first, "-h") { kd_help_main(); return 0; }
+        if kd_eq(first, "--version") || kd_eq(first, "-V") { println("kdai", KDAI_VERSION); return 0; }
+    }
+    if !is_cmd { cmd = "summarize"; from = 0; }
+    if kd_eq(cmd, "version") { println("kdai", KDAI_VERSION, "(KingCobra 2.10.2, KGPU", KGPU_VERSION, ")"); return 0; }
+    if kd_eq(cmd, "help") {
+        kd_help_main(); return 0;
+    }
+    var o: KdOpts;
+    let err = kd_parse_opts(&args, from, &o);
+    if err != null { return kd_usage_fail(err); }
+    kd_color = o.color == 1 || (o.color == -1 && kd_isatty(1) && kd_getenv("NO_COLOR") == null);
+    if o.out != null { kd_color = false; }
+    if kd_eq(cmd, "summarize") || kd_eq(cmd, "sum") { return kd_cmd_summarize(&o); }
+    if kd_eq(cmd, "keywords") { return kd_cmd_keywords(&o); }
+    if kd_eq(cmd, "train") { return kd_cmd_train(&o); }
+    if kd_eq(cmd, "eval") { return kd_cmd_eval(&o); }
+    if kd_eq(cmd, "repl") { return kd_cmd_repl(&o); }
+    if kd_eq(cmd, "session") { return kd_cmd_session(&o); }
+    if kd_eq(cmd, "model") { return kd_cmd_model(&o); }
+    if kd_eq(cmd, "info") { return kd_cmd_info(&o); }
+    if kd_eq(cmd, "bench") { return kd_cmd_bench(&o); }
+    return kd_usage_fail("unknown command");
+}

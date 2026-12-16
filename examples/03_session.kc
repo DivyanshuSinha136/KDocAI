@@ -1,0 +1,27 @@
+// 03_session -- sessions: several documents, follow-up summaries, feedback, learning, persistence.
+//   KDAI_HOME=/tmp/kdai-demo kcs run -I deps/kgpu examples/03_session.kc
+import "../kdocai.kc";
+
+fn main() -> int {
+    let s = kd_new(KD_DEV_AUTO, null);
+    let se = kd_sess_new("api-demo");
+    kd_sess_add_file(se, "corpus/mars.md");
+    kd_sess_add_file(se, "corpus/coffee.txt");
+    se->cur = 0; se->cfg.nsent = 3;
+
+    var r = kd_sess_summarize(se, s, "summarize");
+    for i in 0..r->texts.n { println("[", i + 1, "]", r->texts.p[i]); }
+    kd_sess_feedback(se, 1, true);                       // I liked sentence 1 ...
+    kd_sess_feedback(se, 3, false);                      // ... and not sentence 3
+    println("learned from", kd_sess_learn(se, s, 40, 0.01), "judgements");
+
+    se->cfg.nsent = 5;                                   // "more"
+    kd_sess_set_query(se, "risks for astronauts");
+    r = kd_sess_summarize(se, s, "ask: risks for astronauts");
+    println(r->text);
+
+    kd_sess_save(se);                                    // ~/.kdocai/sessions/api-demo.kds
+    let again = kd_sess_load("api-demo");
+    println("reloaded:", again->docs.n, "documents,", again->turns.n, "summaries");
+    return 0;
+}

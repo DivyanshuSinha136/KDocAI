@@ -1,0 +1,1 @@
+Machine learning tools help doctors by detecting tumours in medical images and predicting which patients may deteriorate, sometimes matching experienced radiologists. Bias, privacy and errors are real risks, so regulators demand evidence of safety and doctors must still check every result.

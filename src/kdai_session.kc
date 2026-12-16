@@ -1,0 +1,282 @@
+//! kdai_session -- persistent sessions: the documents you loaded, the settings you chose, every summary you asked for,
+//! the sentences you liked or disliked, and the follow-up commands (more, shorter, ask, focus) that build on them.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_train.kc";
+
+struct KdSessDoc { name: *u8, path: *u8, text: *u8, fmt: int }
+struct KdFeedback { doc: int, sent: int, label: float, text: *u8 }
+struct KdTurn { cmd: *u8, doc: int, stamp: int, out: *u8 }
+
+struct KdSession {
+    name: *u8, created: int, updated: int,
+    model: *u8,                    // path of the model the session was using ("" = built-in)
+    cfg: KdCfg,                    // the settings of this session (cfg.query is owned by the session)
+    docs: Vec<KdSessDoc>,
+    cache: Vec<*KdDoc>,            // parsed documents, parallel to docs (null until first use)
+    cur: int,                      // current document
+    turns: Vec<KdTurn>,
+    fb: Vec<KdFeedback>,
+    last_doc: int,
+    last_ids: Vec<int>,            // sentences of the most recent summary (so like / dislike can refer to them by number)
+    dirty: bool
+}
+
+fn kd_sess_dir() -> *u8 { let h = kd_home(); let d = kd_join(h, "sessions"); free(h); return d; }
+
+/// session names are limited to letters, digits, '-', '_' and '.'
+fn kd_sess_name_ok(n: *u8) -> bool {
+    if strlen(n) == 0 || strlen(n) > 64 || n[0] == '.' { return false; }
+    var i = 0;
+    while n[i] != 0 { let c = n[i] as int; if !(kd_is_alpha(c) || kd_is_digit(c) || c == '-' || c == '_' || c == '.') { return false; } i++; }
+    return true;
+}
+fn kd_sess_path(name: *u8) -> *u8 {
+    let d = kd_sess_dir(); let f = kd_cat(name, ".kds"); let p = kd_join(d, f); free(d); free(f); return p;
+}
+fn kd_ensure_dirs() {
+    let h = kd_home(); kd_mkdir(h);
+    let d = kd_join(h, "sessions"); kd_mkdir(d); free(d); free(h);
+}
+
+fn kd_sess_new(name: *u8) -> *KdSession {
+    let s = alloc(sizeof(KdSession)) as *KdSession;
+    s->name = strdup(name); s->created = kd_epoch(); s->updated = s->created;
+    s->model = strdup(""); s->cfg = kd_cfg_default(); s->cur = -1; s->last_doc = -1;
+    return s;
+}
+fn kd_sess_free(s: *KdSession) {
+    if s == null { return; }
+    for i in 0..s->docs.n { free(s->docs.p[i].name); free(s->docs.p[i].path); free(s->docs.p[i].text); }
+    for i in 0..s->cache.n { if s->cache.p[i] != null { kd_doc_free(s->cache.p[i]); } }
+    for i in 0..s->turns.n { free(s->turns.p[i].cmd); free(s->turns.p[i].out); }
+    for i in 0..s->fb.n { free(s->fb.p[i].text); }
+    s->docs.release(); s->cache.release(); s->turns.release(); s->fb.release(); s->last_ids.release();
+    free(s->name); free(s->model);
+    if s->cfg.query != null { free(s->cfg.query); }
+    free(s as *u8);
+}
+
+fn kd_sess_set_query(s: *KdSession, q: *u8) {
+    if s->cfg.query != null { free(s->cfg.query); s->cfg.query = null; }
+    if q != null && strlen(q) > 0 { s->cfg.query = strdup(q); }
+}
+
+/// add a document by value; returns its index
+fn kd_sess_add_text(s: *KdSession, name: *u8, path: *u8, text: *u8, fmt: int) -> int {
+    var d: KdSessDoc;
+    d.name = strdup(name); d.path = strdup(path == null ? "" : path); d.text = strdup(text); d.fmt = fmt;
+    s->docs.push(d); s->cache.push(null);
+    s->cur = s->docs.n - 1; s->dirty = true;
+    return s->cur;
+}
+/// load a .txt / .md file into the session; returns its index or -1
+fn kd_sess_add_file(s: *KdSession, path: *u8) -> int {
+    let f = kd_format_of(path);
+    if f < 0 { kd_set_error(kd_cat3("unsupported document type: ", path, " (KDocAI reads .txt and .md)")); return -1; }
+    var n = 0; let t = kd_read_file(path, &n);
+    if t == null { return -1; }
+    for i in 0..kd_imin(n, 1024) { if t[i] == 0 { kd_set_error(kd_cat("binary file, not text: ", path)); free(t); return -1; } }
+    let b = kd_basename(path);
+    let i = kd_sess_add_text(s, b, path, t, f);
+    free(b); free(t);
+    return i;
+}
+fn kd_sess_doc(s: *KdSession, i: int) -> *KdDoc {
+    if i < 0 || i >= s->docs.n { return null; }
+    if s->cache.p[i] == null {
+        let d = kd_doc_from_text(s->docs.p[i].name, s->docs.p[i].text, s->docs.p[i].fmt);
+        if strlen(s->docs.p[i].path) > 0 { d->path = strdup(s->docs.p[i].path); }
+        s->cache.p[i] = d;
+    }
+    return s->cache.p[i];
+}
+
+/// Summarise the current document with the session's settings and record the turn.  `cmd` describes why (for the history).
+fn kd_sess_summarize(s: *KdSession, sm: *KdSummarizer, cmd: *u8) -> *KdSummary {
+    let d = kd_sess_doc(s, s->cur);
+    if d == null { kd_set_error("the session has no document yet (load one first)"); return null; }
+    let r = kd_summarize(sm, d, &s->cfg);
+    s->last_doc = s->cur;
+    s->last_ids.clear();
+    for i in 0..r->ids.n { s->last_ids.push(r->ids.p[i]); }
+    var t: KdTurn; t.cmd = strdup(cmd); t.doc = s->cur; t.stamp = kd_epoch(); t.out = strdup(r->text);
+    s->turns.push(t); s->updated = t.stamp; s->dirty = true;
+    return r;
+}
+
+/// Record a judgement on sentence number `num` (1-based) of the last summary.  Returns false when there is no such sentence.
+fn kd_sess_feedback(s: *KdSession, num: int, like: bool) -> bool {
+    if s->last_doc < 0 || num < 1 || num > s->last_ids.n { kd_set_error("no such sentence in the last summary"); return false; }
+    let d = kd_sess_doc(s, s->last_doc);
+    let si = s->last_ids.p[num - 1];
+    // a later judgement replaces an earlier one on the same sentence
+    for i in 0..s->fb.n { if s->fb.p[i].doc == s->last_doc && s->fb.p[i].sent == si { s->fb.p[i].label = like ? 1.0 : 0.0; s->dirty = true; return true; } }
+    var f: KdFeedback; f.doc = s->last_doc; f.sent = si; f.label = like ? 1.0 : 0.0; f.text = strdup(d->sents.p[si].text);
+    s->fb.push(f); s->dirty = true;
+    return true;
+}
+
+/// Fine-tune the model on all feedback of the session.  Returns the number of judgements used, or -1.
+fn kd_sess_learn(s: *KdSession, sm: *KdSummarizer, steps: int, lr: float) -> int {
+    if s->fb.n == 0 { kd_set_error("no feedback yet: use like / dislike after a summary"); return -1; }
+    var used = 0;
+    for di in 0..s->docs.n {
+        var ids: Vec<int>; var lb: Vec<float>;
+        for i in 0..s->fb.n { if s->fb.p[i].doc == di { ids.push(s->fb.p[i].sent); lb.push(s->fb.p[i].label); } }
+        if ids.n > 0 {
+            let d = kd_sess_doc(s, di);
+            let loss = kd_learn_feedback(sm, d, ids.p, lb.p, ids.n, steps, lr);
+            if loss >= 0.0 { used += ids.n; }
+        }
+        ids.release(); lb.release();
+    }
+    return used;
+}
+
+// ------------------------------------------------------------------ persistence
+fn kd_split_tab(line: *u8, out: *Vec<*u8>) {
+    var a = 0; var i = 0;
+    loop {
+        if line[i] == 9 || line[i] == 0 { out->push(kd_sub(line, a, i)); a = i + 1; }
+        if line[i] == 0 { break; }
+        i++;
+    }
+}
+fn kd_f(x: float) -> *u8 { return kd_fx(x, 4); }
+fn kd_atof(t: *u8) -> float {
+    var i = 0; var neg = false; var v = 0.0;
+    if t[0] == '-' { neg = true; i++; }
+    while kd_is_digit(t[i] as int) { v = v * 10.0 + (t[i] - 48) as float; i++; }
+    if t[i] == '.' { i++; var sc = 0.1; while kd_is_digit(t[i] as int) { v += (t[i] - 48) as float * sc; sc *= 0.1; i++; } }
+    return neg ? -v : v;
+}
+
+fn kd_sess_save(s: *KdSession) -> bool {
+    kd_ensure_dirs();
+    let o = sb_new();
+    sb_s(o, "KDAI-SESSION\t1\n");
+    sb_s(o, "name\t"); sb_s(o, s->name); sb_c(o, '\n');
+    sb_s(o, "created\t"); sb_i(o, s->created); sb_c(o, '\n');
+    sb_s(o, "updated\t"); sb_i(o, kd_epoch()); sb_c(o, '\n');
+    sb_s(o, "model\t"); sb_s(o, kd_esc(s->model)); sb_c(o, '\n');
+    let c = &s->cfg;
+    sb_s(o, "cfg\tratio="); sb_s(o, kd_f(c->ratio)); sb_s(o, "\tnsent="); sb_i(o, c->nsent); sb_s(o, "\tnwords="); sb_i(o, c->nwords);
+    sb_s(o, "\tstyle="); sb_i(o, c->style); sb_s(o, "\tformat="); sb_i(o, c->format); sb_s(o, "\tcompress="); sb_i(o, c->compress ? 1 : 0);
+    sb_s(o, "\tsection="); sb_i(o, c->by_section ? 1 : 0); sb_s(o, "\tkeywords="); sb_i(o, c->keywords);
+    sb_s(o, "\tlambda="); sb_s(o, kd_f(c->mmr_lambda)); sb_s(o, "\tweight="); sb_s(o, kd_f(c->model_weight));
+    sb_s(o, "\tquery="); sb_s(o, kd_esc(c->query == null ? "" : c->query)); sb_c(o, '\n');
+    sb_s(o, "cur\t"); sb_i(o, s->cur); sb_c(o, '\n');
+    for i in 0..s->docs.n {
+        sb_s(o, "doc\t"); sb_i(o, s->docs.p[i].fmt); sb_c(o, '\t'); sb_s(o, kd_esc(s->docs.p[i].name)); sb_c(o, '\t'); sb_s(o, kd_esc(s->docs.p[i].path));
+        sb_s(o, "\t"); sb_s(o, kd_esc(s->docs.p[i].text)); sb_c(o, '\n');
+    }
+    for i in 0..s->turns.n {
+        sb_s(o, "turn\t"); sb_i(o, s->turns.p[i].doc); sb_c(o, '\t'); sb_i(o, s->turns.p[i].stamp); sb_c(o, '\t');
+        sb_s(o, kd_esc(s->turns.p[i].cmd)); sb_c(o, '\t'); sb_s(o, kd_esc(s->turns.p[i].out)); sb_c(o, '\n');
+    }
+    for i in 0..s->fb.n {
+        sb_s(o, "fb\t"); sb_i(o, s->fb.p[i].doc); sb_c(o, '\t'); sb_i(o, s->fb.p[i].sent); sb_c(o, '\t'); sb_s(o, kd_f(s->fb.p[i].label));
+        sb_c(o, '\t'); sb_s(o, kd_esc(s->fb.p[i].text)); sb_c(o, '\n');
+    }
+    sb_s(o, "last\t"); sb_i(o, s->last_doc);
+    for i in 0..s->last_ids.n { sb_c(o, '\t'); sb_i(o, s->last_ids.p[i]); }
+    sb_c(o, '\n');
+    let p = kd_sess_path(s->name);
+    let ok = kd_write_file(p, o->p, o->len);
+    free(p); free(o->p); free(o as *u8);
+    if ok { s->dirty = false; }
+    return ok;
+}
+
+fn kd_atoi(t: *u8) -> int { var i = 0; var neg = false; var v = 0; if t[0] == '-' { neg = true; i++; } while kd_is_digit(t[i] as int) { v = v * 10 + (t[i] - 48) as int; i++; } return neg ? -v : v; }
+
+/// Load a session by name (from the session directory) or by path (anything containing '/' or ending in .kds).
+fn kd_sess_load(ref: *u8) -> *KdSession {
+    var p: *u8;
+    if strstr(ref, "/") >= 0 || kd_ends(ref, ".kds") { p = strdup(ref); }
+    else { if !kd_sess_name_ok(ref) { kd_set_error("invalid session name"); return null; } p = kd_sess_path(ref); }
+    var n = 0; let txt = kd_read_file(p, &n);
+    if txt == null { kd_set_error(kd_cat("no such session: ", ref)); free(p); return null; }
+    free(p);
+    var lines: Vec<*u8>; var a = 0;
+    for i in 0..n + 1 { if i == n || txt[i] == 10 { lines.push(kd_sub(txt, a, i)); a = i + 1; } }
+    free(txt);
+    if lines.n == 0 || !kd_starts(lines.p[0], "KDAI-SESSION") { kd_set_error("not a KDocAI session file"); kd_free_strings(&lines); return null; }
+    let s = kd_sess_new("session");
+    for li in 1..lines.n {
+        if strlen(lines.p[li]) == 0 { continue; }
+        var f: Vec<*u8>; kd_split_tab(lines.p[li], &f);
+        let k = f.p[0];
+        if kd_eq(k, "name") && f.n > 1 { free(s->name); s->name = strdup(f.p[1]); }
+        else if kd_eq(k, "created") && f.n > 1 { s->created = kd_atoi(f.p[1]); }
+        else if kd_eq(k, "updated") && f.n > 1 { s->updated = kd_atoi(f.p[1]); }
+        else if kd_eq(k, "model") && f.n > 1 { free(s->model); s->model = kd_unesc(f.p[1]); }
+        else if kd_eq(k, "cur") && f.n > 1 { s->cur = kd_atoi(f.p[1]); }
+        else if kd_eq(k, "cfg") {
+            for j in 1..f.n {
+                let e = strstr(f.p[j], "="); if e < 0 { continue; }
+                let key = kd_sub(f.p[j], 0, e); let v = f.p[j] + e + 1;
+                if kd_eq(key, "ratio") { s->cfg.ratio = kd_atof(v); } else if kd_eq(key, "nsent") { s->cfg.nsent = kd_atoi(v); }
+                else if kd_eq(key, "nwords") { s->cfg.nwords = kd_atoi(v); } else if kd_eq(key, "style") { s->cfg.style = kd_atoi(v); }
+                else if kd_eq(key, "format") { s->cfg.format = kd_atoi(v); } else if kd_eq(key, "compress") { s->cfg.compress = kd_atoi(v) != 0; }
+                else if kd_eq(key, "section") { s->cfg.by_section = kd_atoi(v) != 0; } else if kd_eq(key, "keywords") { s->cfg.keywords = kd_atoi(v); }
+                else if kd_eq(key, "lambda") { s->cfg.mmr_lambda = kd_atof(v); } else if kd_eq(key, "weight") { s->cfg.model_weight = kd_atof(v); }
+                else if kd_eq(key, "query") { let q = kd_unesc(v); kd_sess_set_query(s, q); free(q); }
+                free(key);
+            }
+        }
+        else if kd_eq(k, "doc") && f.n > 4 {
+            var d: KdSessDoc; d.fmt = kd_atoi(f.p[1]); d.name = kd_unesc(f.p[2]); d.path = kd_unesc(f.p[3]); d.text = kd_unesc(f.p[4]);
+            s->docs.push(d); s->cache.push(null);
+        }
+        else if kd_eq(k, "turn") && f.n > 4 {
+            var t: KdTurn; t.doc = kd_atoi(f.p[1]); t.stamp = kd_atoi(f.p[2]); t.cmd = kd_unesc(f.p[3]); t.out = kd_unesc(f.p[4]);
+            s->turns.push(t);
+        }
+        else if kd_eq(k, "fb") && f.n > 4 {
+            var b: KdFeedback; b.doc = kd_atoi(f.p[1]); b.sent = kd_atoi(f.p[2]); b.label = kd_atof(f.p[3]); b.text = kd_unesc(f.p[4]);
+            s->fb.push(b);
+        }
+        else if kd_eq(k, "last") && f.n > 1 { s->last_doc = kd_atoi(f.p[1]); for j in 2..f.n { s->last_ids.push(kd_atoi(f.p[j])); } }
+        kd_free_strings(&f);
+    }
+    kd_free_strings(&lines);
+    if s->cur >= s->docs.n { s->cur = s->docs.n - 1; }
+    s->dirty = false;
+    return s;
+}
+
+/// names of the saved sessions (without extension), sorted
+fn kd_sess_list(out: *Vec<*u8>) -> int {
+    let d = kd_sess_dir();
+    var names: Vec<*u8>;
+    if kd_list_dir(d, &names) < 0 { free(d); return 0; }
+    free(d);
+    for i in 0..names.n {
+        if kd_ends(names.p[i], ".kds") { out->push(kd_sub(names.p[i], 0, strlen(names.p[i]) - 4)); }
+    }
+    kd_free_strings(&names);
+    return out->n;
+}
+fn kd_sess_delete(name: *u8) -> bool {
+    if !kd_sess_name_ok(name) { return false; }
+    let p = kd_sess_path(name); let ok = kd_delete_file(p); free(p); return ok;
+}
+
+/// A Markdown transcript of the session.
+fn kd_sess_export(s: *KdSession) -> *u8 {
+    let o = sb_new();
+    sb_s(o, "# KDocAI session: "); sb_s(o, s->name); sb_s(o, "\n\n");
+    sb_s(o, "- documents: "); sb_i(o, s->docs.n); sb_s(o, "\n- summaries: "); sb_i(o, s->turns.n); sb_s(o, "\n- feedback judgements: "); sb_i(o, s->fb.n); sb_s(o, "\n\n");
+    for i in 0..s->docs.n { sb_s(o, "## Document "); sb_i(o, i + 1); sb_s(o, ": "); sb_s(o, s->docs.p[i].name); sb_s(o, "\n\n"); }
+    for i in 0..s->turns.n {
+        sb_s(o, "## Turn "); sb_i(o, i + 1); sb_s(o, " ("); sb_s(o, s->turns.p[i].cmd); sb_s(o, ") on `");
+        sb_s(o, s->turns.p[i].doc >= 0 && s->turns.p[i].doc < s->docs.n ? s->docs.p[s->turns.p[i].doc].name : "?"); sb_s(o, "`\n\n");
+        sb_s(o, s->turns.p[i].out); sb_s(o, "\n");
+    }
+    if s->fb.n > 0 {
+        sb_s(o, "## Feedback\n\n");
+        for i in 0..s->fb.n { sb_s(o, s->fb.p[i].label > 0.5 ? "- liked: " : "- disliked: "); sb_s(o, s->fb.p[i].text); sb_c(o, '\n'); }
+    }
+    return sb_take(o);
+}

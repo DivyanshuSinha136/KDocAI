@@ -1,0 +1,17 @@
+import "../src/kdai_train.kc";
+fn run(dev: int) -> float {
+    let s = kd_new(dev, null);
+    var pairs: Vec<KdPair>;
+    kd_collect_pairs("corpus", &pairs, false);
+    var tc = kd_train_defaults();
+    tc.epochs = 3; tc.patience = 40; tc.V = 512; tc.D = 16; tc.H = 16; tc.verbose = false;
+    var res: KdTrainResult;
+    kd_train(s, &pairs, &tc, &res);
+    return res.train_loss;
+}
+fn main() -> int {
+    let a = run(KD_DEV_HOST); let t0 = kd_now();
+    let b = run(KD_DEV_GPU);
+    println("host loss", kd_fx(a, 5), " kgpu loss", kd_fx(b, 5), " kgpu secs", kd_fx(kd_now() - t0, 1));
+    let d = a - b; return (d < 0.001 && d > -0.001) ? 0 : 1;
+}

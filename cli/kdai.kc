@@ -1,0 +1,7 @@
+//! kdai -- command line entry point of KDocAI.
+//! Build: kcs build -I deps/kgpu cli/kdai.kc -o kdai      Run: kcs run -I deps/kgpu cli/kdai.kc -- <args>
+import "../src/kdai_cli.kc";
+
+fn main(argc: int, argv: **u8) -> int {
+    return kd_main(argc, argv);
+}

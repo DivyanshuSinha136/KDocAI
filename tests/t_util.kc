@@ -1,0 +1,17 @@
+import "../src/kdai_util.kc";
+fn main() -> int {
+    var v: Vec<*u8>;
+    v.push("b"); v.push("a");
+    var m = kd_map_new(4);
+    for i in 0..100 { kd_map_add(m, itoa(i % 10), 1); }
+    assert_eq(kd_map_get(m, "3"), 10);
+    var r: KdRng; r.seed(7);
+    let a = r.unit(); assert(a >= 0.0 && a < 1.0);
+    assert(kd_eq(kd_stem("/x/y/doc.final.md"), "doc.final"));
+    assert(kd_eq(kd_ext("A.MD"), "md"));
+    let e = kd_esc("a\nb\\c"); assert(kd_eq(kd_unesc(e), "a\nb\\c"));
+    assert(kd_write_text("/tmp/kd_t.txt", "hello"));
+    var n = 0; let t = kd_read_file("/tmp/kd_t.txt", &n); assert(n == 5 && kd_eq(t, "hello"));
+    println("util ok", kd_fx(3.14159, 2), kd_count_words(" a bb  c "));
+    return 0;
+}

@@ -1,0 +1,158 @@
+// Core behaviour tests.  Run: kcs run -I deps/kgpu tests/test_core.kc   (all tests: tests/run_all.sh)
+import "../kdocai.kc";
+
+var failures: int;
+fn check(ok: bool, what: *u8) { if ok { println("  ok  ", what); } else { println("  FAIL", what); failures++; } }
+fn near(a: float, b: float, e: float) -> bool { let d = a - b; return d < e && d > -e; }
+
+fn test_text() {
+    var v: Vec<*u8>;
+    kd_split_sentences("Dr. Smith went to Washington, D.C. on Jan. 5. He paid $3.50 for coffee! Was it good? Yes. \"Great,\" she said. Next one", &v);
+    check(v.n == 6, "sentence splitter keeps abbreviations, decimals and quotes together");
+    check(kd_starts(v.p[0], "Dr. Smith") && kd_ends(v.p[0], "Jan. 5."), "  first sentence intact");
+    var t: Vec<*u8>;
+    kd_content_tokens("The runners were running quickly; don't stop-now, cities!", &t);
+    check(t.n == 6 && kd_eq(t.p[0], "runner") && kd_eq(t.p[1], "run") && kd_eq(t.p[2], "quick") && kd_eq(t.p[5], "city"), "tokenizer drops stop words and stems");
+    check(kd_eq(kd_normalize("\xe2\x80\x9cHi\xe2\x80\x9d \xe2\x80\x94 it\xe2\x80\x99s"), "\"Hi\" - it's"), "typographic characters are normalised");
+}
+
+fn test_docs() {
+    let md = "---\ntitle: \"My Notes\"\n---\n# Heading One\n\nThis is **bold** text with a [link](http://x.com) and `code`. Second sentence here.\n\n- item one is here\n- item two [x](y)\n\n```\ncode block. ignored.\n```\n\n## Sub Section\n\n> quoted line about things.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nLast paragraph text.";
+    let d = kd_doc_from_text("n.md", md, KD_FMT_MD);
+    check(kd_eq(d->title, "My Notes"), "markdown front-matter title");
+    check(d->ncode == 1 && d->sents.n == 6, "code blocks and tables are skipped (6 sentences)");
+    check(d->sections.n == 3 && kd_eq(d->sections.p[2].title, "Sub Section"), "headings become sections");
+    check(kd_eq(d->sents.p[0].text, "This is bold text with a link and code.") && d->sents.p[0].emph == 1, "inline markdown is cleaned");
+    check(d->sents.p[2].kind == KD_K_LIST && d->sents.p[4].kind == KD_K_QUOTE, "list items and quotes are recognised");
+    let e = kd_doc_from_text("r.txt", "INTRODUCTION\n\nThis report covers\nthe results of the year. It was good.\n\nKey Findings\n\n- first finding here\n- second finding here\n", KD_FMT_TXT);
+    check(e->sections.n == 3 && kd_eq(e->sections.p[1].title, "INTRODUCTION"), "plain-text headings are detected");
+    check(kd_eq(e->sents.p[0].text, "This report covers the results of the year."), "hard-wrapped lines are joined");
+    check(kd_doc_load("README.pdf") == null && kd_contains(kd_error(), "unsupported"), "unsupported types are refused");
+    check(kd_doc_load("/nonexistent/file.md") == null, "missing files give an error, not a crash");
+}
+
+fn test_rouge() {
+    let a = kd_rouge("the cat sat on the mat", "the cat sat on the mat");
+    check(near(a.r1, 1.0, 1.0e-6) && near(a.r2, 1.0, 1.0e-6) && near(a.rl, 1.0, 1.0e-6), "ROUGE of identical text is 1");
+    let b = kd_rouge("cat", "dog");
+    check(near(b.r1, 0.0, 1.0e-6), "ROUGE of disjoint text is 0");
+    let c = kd_rouge("the cat sat", "the cat ran away");
+    check(near(c.r1, 2.0 * (2.0 / 3.0) * (2.0 / 4.0) / (2.0 / 3.0 + 2.0 / 4.0), 1.0e-3), "ROUGE-1 F1 matches the hand computation");
+}
+
+var solar: *u8 = "# Solar Power Growth\n\nSolar power capacity grew faster than any other energy source last year. Installations of solar panels reached a record high across many countries. In summary, solar energy is now the cheapest source of new electricity in most regions.\n\n## Costs\n\nCosts have fallen because of manufacturing scale and better panel technology. Falling solar panel costs drive adoption in homes and businesses. Analysts (including several banks) expect prices to keep dropping.\n\n## Misc\n\nMy cat likes sleeping on the sofa all afternoon long. The weather was cloudy yesterday evening in the city.\n\n## Storage\n\nGrid storage remains a challenge for solar energy since the sun does not shine at night. Battery storage prices are also falling quickly.";
+
+fn has(r: *KdSummary, needle: *u8) -> bool { for i in 0..r->texts.n { if kd_contains(r->texts.p[i], needle) { return true; } } return false; }
+
+fn test_summarizer(pref: int, label: *u8) {
+    println(label);
+    let s = kd_new(pref, null);
+    var cfg = kd_cfg_default();
+    cfg.nsent = 3;
+    let r = kd_summarize_text(s, "solar.md", solar, KD_FMT_MD, &cfg);
+    check(r->ids.n == 3, "exactly the requested number of sentences");
+    check(!has(r, "cat") && !has(r, "weather"), "off-topic sentences are left out");
+    var sorted = true; for i in 1..r->ids.n { if r->ids.p[i] <= r->ids.p[i - 1] { sorted = false; } }
+    check(sorted, "sentences keep document order");
+    check(kd_contains(r->text, "Solar Power Growth"), "title is shown");
+    kd_summary_free(r);
+
+    cfg.nsent = 1; cfg.query = "battery storage at night";
+    let q = kd_summarize_text(s, "solar.md", solar, KD_FMT_MD, &cfg);
+    check(has(q, "storage"), "query focus selects the storage sentence");
+    kd_summary_free(q);
+
+    cfg.query = null; cfg.nsent = 0; cfg.nwords = 30;
+    let w = kd_summarize_text(s, "solar.md", solar, KD_FMT_MD, &cfg);
+    check(w->words_out >= 20 && w->words_out <= 42, "word budget is respected (about 30 words)");
+    kd_summary_free(w);
+
+    cfg.nwords = 0; cfg.ratio = 0.4; cfg.by_section = true; cfg.style = KD_STYLE_BULLETS; cfg.format = KD_OUT_MD; cfg.compress = true;
+    let b = kd_summarize_text(s, "solar.md", solar, KD_FMT_MD, &cfg);
+    check(kd_contains(b->text, "## Costs") && kd_contains(b->text, "## Storage") && !kd_contains(b->text, "## Misc"), "per-section mode groups by heading and skips the irrelevant section");
+    check(kd_contains(b->text, "- "), "bullet style");
+    kd_summary_free(b);
+
+    cfg.by_section = false; cfg.format = KD_OUT_JSON; cfg.keywords = 4; cfg.compress = false;
+    let j = kd_summarize_text(s, "solar.md", solar, KD_FMT_MD, &cfg);
+    check(j->text[0] == '{' && kd_contains(j->text, "\"points\"") && kd_contains(j->text, "\"keywords\": [\"") && j->keywords.n == 4, "JSON output with keywords");
+    kd_summary_free(j);
+
+    cfg.format = KD_OUT_TEXT; cfg.keywords = 0;
+    let e = kd_summarize_text(s, "empty.txt", "hi.", KD_FMT_TXT, &cfg);
+    check(e->ids.n == 0 && kd_contains(e->text, "nothing to summarise"), "empty / tiny documents are handled");
+    kd_summary_free(e);
+
+    // long document -> chunked map-reduce
+    let big = sb_new();
+    for i in 0..30 { sb_s(big, solar); sb_s(big, "\n\n"); }
+    cfg.chunk = 50; cfg.nsent = 4;
+    let L = kd_summarize_text(s, "big.md", big->p, KD_FMT_MD, &cfg);
+    check(L->chunks > 1 && L->ids.n >= 1 && !has(L, "cat"), "long documents use several chunks and still avoid off-topic text");
+    kd_summary_free(L);
+    kd_free(s);
+}
+
+fn test_model() {
+    let m = kd_model_new(256, 8, 8, 3);
+    m->trained = 1; m->epochs = 2; m->docs = 3; m->sents = 40; kd_model_set_name(m, "unit");
+    check(kd_model_save(m, "/tmp/kd_unit.kdm"), "model saves");
+    let l = kd_model_load("/tmp/kd_unit.kdm");
+    check(l != null && kd_model_hash(l) == kd_model_hash(m) && kd_eq(&l->name[0], "unit"), "model round-trips bit-exactly");
+    var n = 0; let raw = kd_read_file("/tmp/kd_unit.kdm", &n);
+    raw[n / 2] = raw[n / 2] ^ 0x55;
+    kd_write_file("/tmp/kd_bad.kdm", raw, n);
+    check(kd_model_load("/tmp/kd_bad.kdm") == null && kd_contains(kd_error(), "checksum"), "a damaged model file is rejected");
+    kd_write_file("/tmp/kd_short.kdm", raw, 100);
+    check(kd_model_load("/tmp/kd_short.kdm") == null, "a truncated model file is rejected");
+    check(kd_model_load("corpus/solar.md") == null, "a non-model file is rejected");
+}
+
+fn test_training() {
+    let s = kd_new(KD_DEV_HOST, null);
+    var pairs: Vec<KdPair>;
+    check(kd_collect_pairs("corpus", &pairs, false) == 10, "10 training pairs found in corpus/");
+    var tc = kd_train_defaults();
+    tc.epochs = 30; tc.patience = 30; tc.V = 512; tc.D = 16; tc.H = 16; tc.verbose = false;
+    var res: KdTrainResult;
+    let ok = kd_train(s, &pairs, &tc, &res);
+    check(ok && kd_is_trained(s), "training runs");
+    check(res.train_loss < 0.55, "training loss decreases (below 0.55 from about 0.7)");
+    check(res.final_r1 > res.base_r1, "ROUGE-1 on the training documents improves over the heuristics");
+    var cfg = kd_cfg_default(); cfg.nsent = 2;
+    let r = kd_summarize_file(s, "corpus/mars.md", &cfg);
+    check(r != null && r->trained && r->ids.n == 2, "the trained model summarizes");
+    var tcp = tc; tcp.pseudo = true; tcp.fresh = true;
+    var pp: Vec<KdPair>; kd_collect_pairs("corpus", &pp, true);
+    check(kd_train(s, &pp, &tcp, &res), "pseudo-label training (no references) runs");
+}
+
+fn test_session() {
+    let s = kd_new(KD_DEV_HOST, null);
+    let se = kd_sess_new("core-test");
+    check(kd_sess_add_file(se, "corpus/solar.md") == 0 && kd_sess_add_file(se, "corpus/sleep.txt") == 1, "documents join the session");
+    se->cur = 0; se->cfg.nsent = 3; se->cfg.style = KD_STYLE_BULLETS; kd_sess_set_query(se, "storage");
+    let r = kd_sess_summarize(se, s, "summarize");
+    check(r->ids.n == 3 && se->last_ids.n == 3, "session summary is recorded");
+    check(kd_sess_feedback(se, 1, true) && kd_sess_feedback(se, 2, false) && !kd_sess_feedback(se, 9, true), "feedback accepts valid sentence numbers only");
+    check(kd_sess_learn(se, s, 5, 0.01) == 2 && kd_is_trained(s), "learning from feedback fine-tunes the model");
+    check(kd_sess_save(se), "session saves");
+    let l = kd_sess_load("core-test");
+    check(l != null && l->docs.n == 2 && l->turns.n == 1 && l->fb.n == 2 && l->cfg.nsent == 3 && l->cfg.style == KD_STYLE_BULLETS && kd_eq(l->cfg.query, "storage"), "session reloads with documents, turns, feedback and settings");
+    check(kd_eq(l->docs.p[0].text, se->docs.p[0].text) && l->last_ids.n == 3, "document text and last summary survive");
+    check(kd_sess_load("../../etc/passwd") == null, "unsafe session names are refused");
+    check(kd_sess_delete("core-test"), "session deletes");
+}
+
+fn main() -> int {
+    println("text");     test_text();
+    println("documents"); test_docs();
+    println("rouge");    test_rouge();
+    test_summarizer(KD_DEV_HOST, "summarizer (host backend)");
+    test_summarizer(KD_DEV_GPU, "summarizer (KGPU backend)");
+    println("model files"); test_model();
+    println("training");  test_training();
+    println("sessions");  test_session();
+    println(failures == 0 ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
+    return failures;
+}

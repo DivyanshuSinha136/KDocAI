@@ -1,0 +1,428 @@
+//! kdai_summ -- the summarizer: ties documents, GPU analysis, the neural scorer and MMR selection together,
+//! with map-reduce for long documents, query focus, per-section budgets, keywords and output rendering.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_rank.kc";
+import "kdai_rouge.kc";
+
+const KD_DEFAULT_V = 2048;
+const KD_DEFAULT_D = 48;
+const KD_DEFAULT_H = 64;
+
+struct KdSummarizer {
+    dev: *KdDev,
+    model: *KdModel,
+    net: *KdNet,
+    cfg: KdCfg,            // defaults used by kd_summarize_text and the CLI; every call can pass its own
+    runs: int
+}
+
+/// Open the compute device and load a model (`model_path` may be null for the built-in untrained model, which then
+/// summarises with TextRank + the hand-made salience score only).  Returns null on error (see kd_error).
+fn kd_new(device: int, model_path: *u8) -> *KdSummarizer {
+    let s = alloc(sizeof(KdSummarizer)) as *KdSummarizer;
+    s->cfg = kd_cfg_default(); s->cfg.device = device;
+    s->dev = kd_dev_open(device);
+    if model_path != null && strlen(model_path) > 0 {
+        s->model = kd_model_load(model_path);
+        if s->model == null { kd_dev_close(s->dev); free(s as *u8); return null; }
+    } else {
+        s->model = kd_model_new(KD_DEFAULT_V, KD_DEFAULT_D, KD_DEFAULT_H, 1);
+        kd_model_set_name(s->model, "builtin-untrained");
+    }
+    return s;
+}
+fn kd_free(s: *KdSummarizer) {
+    if s == null { return; }
+    kd_net_free(s->net); kd_model_free(s->model); kd_dev_close(s->dev); free(s as *u8);
+}
+/// replace the model (the summarizer takes ownership; the old one is freed)
+fn kd_set_model(s: *KdSummarizer, m: *KdModel) {
+    kd_net_free(s->net); s->net = null;
+    if s->model != null && s->model != m { kd_model_free(s->model); }
+    s->model = m;
+}
+fn kd_net_of(s: *KdSummarizer) -> *KdNet {
+    if s->net == null { s->net = kd_net_new(s->dev, s->model); }
+    return s->net;
+}
+fn kd_is_trained(s: *KdSummarizer) -> bool { return s->model->trained != 0; }
+
+struct KdSummary {
+    doc: *KdDoc, own_doc: bool,
+    ids: Vec<int>,           // selected sentences (index into doc.sents), document order
+    rel: Vec<float>,         // their relevance 0..1
+    texts: Vec<*u8>,         // sentence text as shown (compressed when requested)
+    keywords: Vec<*u8>,
+    text: *u8,               // rendered summary
+    n_usable: int, words_in: int, words_out: int,
+    chunks: int, secs: float,
+    backend: *u8, model_name: *u8, trained: bool, query: *u8
+}
+fn kd_summary_free(r: *KdSummary) {
+    if r == null { return; }
+    r->ids.release(); r->rel.release();
+    for i in 0..r->texts.n { free(r->texts.p[i]); } r->texts.release();
+    for i in 0..r->keywords.n { free(r->keywords.p[i]); } r->keywords.release();
+    if r->text != null { free(r->text); }
+    if r->own_doc { kd_doc_free(r->doc); }
+    if r->query != null { free(r->query); }
+    free(r as *u8);
+}
+
+// ------------------------------------------------------------------ compression
+var kd_fillers: *u8 = "Moreover, |Furthermore, |Additionally, |In addition, |Also, |Indeed, |Basically, |Essentially, |Actually, |Of course, |As we know, |It is worth noting that |It should be noted that |Note that ";
+var kd_inline_fillers: *u8 = " very | really | quite | basically | actually | just | simply ";
+
+/// Light sentence compression: leading connectives, parentheticals and intensifiers are dropped.  New string.
+fn kd_compress(t: *u8) -> *u8 {
+    var cur = strdup(t);
+    // leading filler phrases
+    let f = kd_fillers; var i = 0;
+    while f[i] != 0 {
+        let a = i; while f[i] != 0 && f[i] != '|' { i++; }
+        let p = kd_sub(f, a, i);
+        if kd_starts(cur, p) && strlen(cur) > strlen(p) + 12 {
+            let rest = strdup(cur + strlen(p)); free(cur); cur = rest;
+            if kd_is_lower(cur[0] as int) { cur[0] = (cur[0] - 32) as u8; }
+        }
+        free(p);
+        if f[i] == '|' { i++; }
+    }
+    // parentheticals of at most 60 bytes that contain no digits-only citations worth keeping
+    let s = sb_new(); var k = 0; let n = strlen(cur);
+    while k < n {
+        if cur[k] == '(' {
+            var e = k + 1; while e < n && cur[e] != ')' && cur[e] != '(' { e++; }
+            if e < n && cur[e] == ')' && e - k <= 60 && n > 40 {
+                k = e + 1;
+                if s->len > 0 && s->p[s->len - 1] == ' ' && cur[k] == ' ' { k++; }
+                continue;
+            }
+        }
+        sb_c(s, cur[k] as int); k++;
+    }
+    free(cur); cur = sb_take(s);
+    // intensifiers
+    let g = kd_inline_fillers; i = 0;
+    while g[i] != 0 {
+        let a = i; while g[i] != 0 && g[i] != '|' { i++; }
+        let p = kd_sub(g, a, i);
+        loop {
+            let at = strstr(cur, p);
+            if at < 0 { break; }
+            let out = sb_new();
+            for j in 0..at { sb_c(out, cur[j] as int); }
+            sb_c(out, ' ');
+            sb_s(out, cur + at + strlen(p));
+            free(cur); cur = sb_take(out);
+        }
+        free(p);
+        if g[i] == '|' { i++; }
+    }
+    // tidy: a space before punctuation, double spaces
+    let o = sb_new(); var j = 0;
+    while cur[j] != 0 {
+        let c = cur[j] as int;
+        if c == ' ' && (cur[j + 1] == ' ' || cur[j + 1] == ',' || cur[j + 1] == '.' || cur[j + 1] == ';') { j++; continue; }
+        sb_c(o, c); j++;
+    }
+    free(cur);
+    let r = kd_trim(o->p); free(o->p); free(o as *u8);
+    return r;
+}
+
+// ------------------------------------------------------------------ keywords
+/// The `n` most characteristic terms of a document: stemmed TF-IDF over sentences, with frequent two-word phrases.
+fn kd_keywords(doc: *KdDoc, n: int, out: *Vec<*u8>) {
+    if n <= 0 || doc->sents.n == 0 { return; }
+    let tf = kd_map_new(256); let df = kd_map_new(256); let seen = kd_map_new(256);
+    let rep = kd_map_new(256);                          // stem -> index+1 of the first surface form
+    var surf: Vec<*u8>;
+    let S = doc->sents.n;
+    for i in 0..S {
+        var st: Vec<*u8>; var raw: Vec<*u8>;
+        kd_tokenize(doc->sents.p[i].text, &st, true, true);
+        kd_tokenize(doc->sents.p[i].text, &raw, true, false);
+        for t in 0..st.n {
+            if strlen(st.p[t]) < 3 { continue; }
+            kd_map_add(tf, st.p[t], 1);
+            if kd_map_get(seen, st.p[t]) != i + 1 { kd_map_add(seen, st.p[t], i + 1 - kd_map_get(seen, st.p[t])); kd_map_add(df, st.p[t], 1); }
+            if !kd_map_has(rep, st.p[t]) { surf.push(strdup(raw.p[t])); kd_map_add(rep, st.p[t], surf.n); }
+            if t + 1 < st.n && strlen(st.p[t + 1]) >= 3 {
+                let bg = kd_cat3(st.p[t], " ", st.p[t + 1]);
+                kd_map_add(tf, bg, 1);
+                if !kd_map_has(rep, bg) { surf.push(kd_cat3(raw.p[t], " ", raw.p[t + 1])); kd_map_add(rep, bg, surf.n); }
+                free(bg);
+            }
+        }
+        kd_free_strings(&st); kd_free_strings(&raw);
+    }
+    // score every term
+    var keys: Vec<*u8>; var scores: Vec<float>;
+    for i in 0..tf->cap {
+        let k = tf->keys[i]; if k == null { continue; }
+        let c = tf->vals[i];
+        let sp = strstr(k, " ");
+        if sp < 0 {
+            let d = kd_map_get(df, k);
+            if c >= 2 || S <= 6 { keys.push(k); scores.push(c as float * log(1.0 + S as float / d as float)); }
+        } else if c >= 2 {
+            let a = kd_sub(k, 0, sp); let b = strdup(k + sp + 1);
+            let da = kd_map_get(df, a); let db = kd_map_get(df, b);
+            let ia = log(1.0 + S as float / (da > 0 ? da : 1) as float); let ib = log(1.0 + S as float / (db > 0 ? db : 1) as float);
+            keys.push(k); scores.push(1.7 * c as float * (ia + ib) * 0.5);
+            free(a); free(b);
+        }
+    }
+    // selection sort of the top n, skipping unigrams already inside a chosen phrase
+    var picked: Vec<*u8>;
+    for r in 0..n {
+        var best = -1; var bv = -1.0;
+        for i in 0..keys.n {
+            if scores.p[i] <= bv { continue; }
+            var dup = false;
+            for q in 0..picked.n {
+                if kd_eq(picked.p[q], keys.p[i]) { dup = true; break; }
+                if strstr(picked.p[q], keys.p[i]) >= 0 || strstr(keys.p[i], picked.p[q]) >= 0 { dup = true; break; }
+            }
+            if dup { continue; }
+            bv = scores.p[i]; best = i;
+        }
+        if best < 0 { break; }
+        picked.push(keys.p[best]);
+        out->push(strdup(surf.p[kd_map_get(rep, keys.p[best]) - 1]));
+    }
+    picked.release(); keys.release(); scores.release();
+    kd_free_strings(&surf);
+    kd_map_free(tf); kd_map_free(df); kd_map_free(seen); kd_map_free(rep);
+}
+
+// ------------------------------------------------------------------ the pipeline
+fn kd_sort_ints(v: *Vec<int>) {
+    for i in 1..v->n { let k = v->p[i]; var j = i - 1; while j >= 0 && v->p[j] > k { v->p[j + 1] = v->p[j]; j--; } v->p[j + 1] = k; }
+}
+
+/// Analyse + neural scoring of a list of sentence ids.
+fn kd_score_ids(s: *KdSummarizer, doc: *KdDoc, ids: *int, n: int, cfg: *KdCfg) -> *KdAn {
+    let an = kd_analyze_ids(s->dev, doc, ids, n, s->model->V, cfg);
+    if an->S > 0 && kd_is_trained(s) { kd_net_score(kd_net_of(s), an, cfg); }
+    return an;
+}
+
+/// Summarise a loaded document.  The result is owned by the caller (kd_summary_free).
+fn kd_summarize(s: *KdSummarizer, doc: *KdDoc, cfg: *KdCfg) -> *KdSummary {
+    let t0 = kd_now();
+    let r = alloc(sizeof(KdSummary)) as *KdSummary;
+    r->doc = doc; r->backend = kd_dev_name(s->dev); r->model_name = &s->model->name[0]; r->trained = kd_is_trained(s);
+    if cfg->query != null && strlen(cfg->query) > 0 { r->query = strdup(cfg->query); }
+    r->words_in = doc->nwords;
+    var ids: Vec<int>;
+    kd_usable_ids(doc, 0, doc->sents.n, cfg, &ids);
+    let U = ids.n; r->n_usable = U;
+    if U == 0 { ids.release(); r->secs = kd_now() - t0; kd_render(r, cfg); return r; }
+    let k_total = kd_target_count(cfg, U);
+
+    // ---- stage 1: score the document (in chunks when it is long)
+    var an: *KdAn = null;
+    var rel: *float;
+    if U <= cfg->chunk {
+        an = kd_score_ids(s, doc, ids.p, U, cfg);
+        r->chunks = 1;
+        rel = alloc(an->S * 8 + 8) as *float;
+        kd_relevance(an, cfg, rel);
+    } else {
+        // map: every chunk keeps the best few sentences; reduce: those candidates are analysed together
+        var cand: Vec<int>; var cscore: Vec<float>;
+        var start = 0;
+        while start < U {
+            let cnt = kd_imin(cfg->chunk, U - start);
+            let a = kd_score_ids(s, doc, ids.p + start, cnt, cfg);
+            let rl = alloc(a->S * 8 + 8) as *float;
+            kd_relevance(a, cfg, rl);
+            var keep = kd_imax(8, (4 * k_total * cnt) / U + 2);
+            keep = kd_imin(keep, a->S);
+            let taken = alloc(a->S) as *u8;
+            for q in 0..keep {
+                var bi = -1; var bv = -1.0;
+                for i in 0..a->S { if taken[i] == 0 && rl[i] > bv { bv = rl[i]; bi = i; } }
+                if bi < 0 { break; }
+                taken[bi] = 1; cand.push(a->idx[bi]); cscore.push(rl[bi]);
+            }
+            free(taken); free(rl as *u8); kd_an_free(a);
+            r->chunks++;
+            start += cnt;
+        }
+        // candidates ascending by id (they are produced per chunk, so sort the pair list)
+        for i in 1..cand.n {
+            let k = cand.p[i]; let sc = cscore.p[i]; var j = i - 1;
+            while j >= 0 && cand.p[j] > k { cand.p[j + 1] = cand.p[j]; cscore.p[j + 1] = cscore.p[j]; j--; }
+            cand.p[j + 1] = k; cscore.p[j + 1] = sc;
+        }
+        var cfg2 = *cfg; cfg2.query = null;               // the query is already inside the stored relevance
+        an = kd_score_ids(s, doc, cand.p, cand.n, &cfg2);
+        for i in 0..an->S { an->score[i] = cscore.p[i] as f32; }
+        rel = alloc(an->S * 8 + 8) as *float;
+        kd_relevance(an, &cfg2, rel);
+        cand.release(); cscore.release();
+    }
+
+    // ---- stage 2: choose
+    var sel: Vec<int>;
+    if cfg->by_section && doc->sections.n > 1 {
+        let ns = doc->sections.n;
+        let cnt = alloc(ns * 8) as *int;
+        for i in 0..U { cnt[doc->sents.p[ids.p[i]].section]++; }
+        let alloc_k = alloc(ns * 8) as *int;
+        var total = 0;
+        for sct in 0..ns {
+            if cnt[sct] == 0 { continue; }
+            var ks = 0;
+            if cfg->nsent > 0 { ks = (cfg->nsent as float * cnt[sct] as float / U as float + 0.5) as int; if ks == 0 && cnt[sct] >= 3 { ks = 1; } }
+            else { ks = (cfg->ratio * cnt[sct] as float + 0.5) as int; if ks == 0 && cnt[sct] >= 2 { ks = 1; } }
+            ks = kd_imin(ks, cnt[sct]);
+            alloc_k[sct] = ks; total += ks;
+        }
+        if total == 0 { alloc_k[doc->sents.p[ids.p[0]].section] = 1; }
+        let allowed = alloc(an->S) as *u8;
+        for sct in 0..ns {
+            if alloc_k[sct] == 0 { continue; }
+            for i in 0..an->S { allowed[i] = doc->sents.p[an->idx[i]].section == sct ? 1 : 0; }
+            var wb = 0;
+            if cfg->nwords > 0 { wb = kd_imax(15, cfg->nwords * cnt[sct] / U); }
+            kd_mmr(an, cfg, rel, allowed, alloc_k[sct], wb, cfg->min_rel, &sel);
+        }
+        free(allowed); free(cnt as *u8); free(alloc_k as *u8);
+        kd_sort_ints(&sel);
+    } else {
+        kd_mmr(an, cfg, rel, null, k_total, cfg->nwords, 0.0, &sel);
+    }
+    for i in 0..sel.n {
+        r->ids.push(an->idx[sel.p[i]]); r->rel.push(rel[sel.p[i]]);
+    }
+    sel.release(); ids.release();
+    free(rel as *u8); kd_an_free(an);
+    if cfg->keywords > 0 { kd_keywords(doc, cfg->keywords, &r->keywords); }
+    s->runs++;
+    r->secs = kd_now() - t0;
+    kd_render(r, cfg);
+    return r;
+}
+
+/// Summarise raw text.  `fmt` is KD_FMT_TXT / KD_FMT_MD.
+fn kd_summarize_text(s: *KdSummarizer, name: *u8, text: *u8, fmt: int, cfg: *KdCfg) -> *KdSummary {
+    let d = kd_doc_from_text(name, text, fmt);
+    let r = kd_summarize(s, d, cfg);
+    r->own_doc = true;
+    return r;
+}
+/// Load a .txt / .md file and summarise it.  Returns null on error.
+fn kd_summarize_file(s: *KdSummarizer, path: *u8, cfg: *KdCfg) -> *KdSummary {
+    let d = kd_doc_load(path);
+    if d == null { return null; }
+    let r = kd_summarize(s, d, cfg);
+    r->own_doc = true;
+    return r;
+}
+
+// ------------------------------------------------------------------ rendering
+fn kd_best_index(r: *KdSummary) -> int {
+    var b = 0; for i in 1..r->rel.n { if r->rel.p[i] > r->rel.p[b] { b = i; } } return b;
+}
+
+/// (Re)build r->text, r->texts and r->words_out in the style / format of cfg.
+fn kd_render(r: *KdSummary, cfg: *KdCfg) {
+    let doc = r->doc;
+    for i in 0..r->texts.n { free(r->texts.p[i]); } r->texts.clear();
+    if r->text != null { free(r->text); r->text = null; }
+    r->words_out = 0;
+    for i in 0..r->ids.n {
+        let t = doc->sents.p[r->ids.p[i]].text;
+        let u = cfg->compress ? kd_compress(t) : strdup(t);
+        r->texts.push(u); r->words_out += kd_count_words(u);
+    }
+    let o = sb_new();
+    let n = r->ids.n;
+    let json = cfg->format == KD_OUT_JSON;
+    let md = cfg->format == KD_OUT_MD;
+    if json {
+        sb_s(o, "{\n  \"title\": "); sb_s(o, kd_json(doc->title));
+        sb_s(o, ",\n  \"source\": "); sb_s(o, kd_json(doc->path != null ? doc->path : doc->name));
+        sb_s(o, ",\n  \"type\": "); sb_s(o, doc->fmt == KD_FMT_MD ? "\"md\"" : "\"txt\"");
+        sb_s(o, ",\n  \"sentences_total\": "); sb_i(o, doc->sents.n);
+        sb_s(o, ",\n  \"sentences_usable\": "); sb_i(o, r->n_usable);
+        sb_s(o, ",\n  \"sentences_selected\": "); sb_i(o, n);
+        sb_s(o, ",\n  \"words_in\": "); sb_i(o, r->words_in);
+        sb_s(o, ",\n  \"words_out\": "); sb_i(o, r->words_out);
+        sb_s(o, ",\n  \"compression\": "); sb_f(o, r->words_in > 0 ? r->words_out as float / r->words_in as float : 0.0, 4);
+        sb_s(o, ",\n  \"chunks\": "); sb_i(o, r->chunks);
+        sb_s(o, ",\n  \"seconds\": "); sb_f(o, r->secs, 4);
+        sb_s(o, ",\n  \"backend\": "); sb_s(o, kd_json(r->backend));
+        sb_s(o, ",\n  \"model\": "); sb_s(o, kd_json(r->model_name));
+        sb_s(o, ",\n  \"trained\": "); sb_s(o, r->trained ? "true" : "false");
+        if r->query != null { sb_s(o, ",\n  \"query\": "); sb_s(o, kd_json(r->query)); }
+        sb_s(o, ",\n  \"summary\": ");
+        let j = sb_new();
+        for i in 0..n { if i > 0 { sb_c(j, ' '); } sb_s(j, r->texts.p[i]); }
+        sb_s(o, kd_json(j->p));
+        sb_s(o, ",\n  \"points\": [");
+        for i in 0..n {
+            if i > 0 { sb_c(o, ','); }
+            sb_s(o, "\n    {\"index\": "); sb_i(o, r->ids.p[i]);
+            sb_s(o, ", \"score\": "); sb_f(o, r->rel.p[i], 4);
+            sb_s(o, ", \"section\": "); sb_s(o, kd_json(doc->sections.p[doc->sents.p[r->ids.p[i]].section].title));
+            sb_s(o, ", \"text\": "); sb_s(o, kd_json(r->texts.p[i])); sb_c(o, '}');
+        }
+        sb_s(o, n > 0 ? "\n  ]" : "]");
+        sb_s(o, ",\n  \"keywords\": [");
+        for i in 0..r->keywords.n { if i > 0 { sb_s(o, ", "); } sb_s(o, kd_json(r->keywords.p[i])); }
+        sb_s(o, "]\n}\n");
+        r->text = sb_take(o);
+        return;
+    }
+    if cfg->show_title && strlen(doc->title) > 0 {
+        if md { sb_s(o, "# "); sb_s(o, doc->title); sb_s(o, "\n\n"); }
+        else { sb_s(o, doc->title); sb_c(o, '\n'); for i in 0..kd_imin(strlen(doc->title), 72) { sb_c(o, '='); } sb_s(o, "\n\n"); }
+    }
+    if n == 0 { sb_s(o, "(nothing to summarise: the document has no sentences long enough)\n"); r->text = sb_take(o); return; }
+    var best = -1;
+    if cfg->style == KD_STYLE_TLDR { best = kd_best_index(r); sb_s(o, md ? "**TL;DR:** " : "TL;DR: "); sb_s(o, r->texts.p[best]); sb_s(o, "\n\n"); }
+    var last_sec = -1; var num = 0; var para_open = false;
+    for i in 0..n {
+        if i == best { continue; }
+        let sec = doc->sents.p[r->ids.p[i]].section;
+        if cfg->by_section && doc->sections.n > 1 && sec != last_sec {
+            if para_open { sb_s(o, "\n"); para_open = false; }
+            if sb_len_nonzero(o) { sb_c(o, '\n'); }
+            let st = doc->sections.p[sec].title;
+            if strlen(st) > 0 && !(kd_eq(st, doc->title) && cfg->show_title) { if md { sb_s(o, "## "); sb_s(o, st); sb_s(o, "\n\n"); } else { sb_s(o, st); sb_s(o, ":\n"); } }
+            last_sec = sec; num = 0;
+        }
+        if cfg->style == KD_STYLE_PARAGRAPH {
+            if para_open { sb_c(o, ' '); }
+            sb_s(o, r->texts.p[i]); para_open = true;
+        } else if cfg->style == KD_STYLE_NUMBERED {
+            num++; sb_i(o, num); sb_s(o, ". "); sb_s(o, r->texts.p[i]); sb_c(o, '\n');
+        } else {
+            sb_s(o, "- "); sb_s(o, r->texts.p[i]); sb_c(o, '\n');
+        }
+    }
+    if para_open { sb_c(o, '\n'); }
+    if r->keywords.n > 0 {
+        sb_s(o, md ? "\n**Keywords:** " : "\nKeywords: ");
+        for i in 0..r->keywords.n { if i > 0 { sb_s(o, ", "); } sb_s(o, r->keywords.p[i]); }
+        sb_c(o, '\n');
+    }
+    r->text = sb_take(o);
+}
+fn sb_len_nonzero(o: *Sb) -> bool { return o->len > 0 && !(o->len >= 2 && o->p[o->len - 1] == '\n' && o->p[o->len - 2] == '\n'); }
+
+/// one-line statistics, e.g. "5 of 61 sentences (8%) | 182 -> 94 words | 0.04 s | host"
+fn kd_summary_stats(r: *KdSummary) -> *u8 {
+    let s = sb_new();
+    sb_i(s, r->ids.n); sb_s(s, " of "); sb_i(s, r->n_usable); sb_s(s, " sentences | ");
+    sb_i(s, r->words_in); sb_s(s, " -> "); sb_i(s, r->words_out); sb_s(s, " words (");
+    sb_i(s, r->words_in > 0 ? r->words_out * 100 / r->words_in : 0); sb_s(s, "%) | ");
+    sb_f(s, r->secs, 3); sb_s(s, " s | "); sb_s(s, r->backend);
+    if r->chunks > 1 { sb_s(s, " | "); sb_i(s, r->chunks); sb_s(s, " chunks"); }
+    return sb_take(s);
+}

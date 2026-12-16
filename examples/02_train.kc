@@ -1,0 +1,26 @@
+// 02_train -- train a model on documents with reference summaries, save it, and use it.
+//   kcs run -I deps/kgpu examples/02_train.kc
+import "../kdocai.kc";
+
+fn main() -> int {
+    let s = kd_new(KD_DEV_AUTO, null);
+    var pairs: Vec<KdPair>;
+    if kd_collect_pairs("corpus", &pairs, false) <= 0 { println("no training pairs"); return 1; }
+
+    var tc = kd_train_defaults();
+    tc.epochs = 40; tc.V = 1024; tc.D = 32; tc.H = 32;      // a small net for a small corpus
+    var res: KdTrainResult;
+    if !kd_train(s, &pairs, &tc, &res) { println("training failed:", kd_error()); return 1; }
+    println("trained:", res.epochs, "epochs, ROUGE-1", kd_fx(res.base_r1, 3), "->", kd_fx(res.final_r1, 3), "(on the training documents)");
+
+    kd_model_set_name(s->model, "example");
+    if !kd_model_save(s->model, "/tmp/kdai-example.kdm") { println(kd_error()); return 1; }
+    println(kd_model_describe(s->model));
+
+    // reload it as a fresh summarizer
+    let s2 = kd_new(KD_DEV_AUTO, "/tmp/kdai-example.kdm");
+    var cfg = kd_cfg_default(); cfg.nsent = 2;
+    let r = kd_summarize_file(s2, "corpus/ocean.md", &cfg);
+    println(r->text);
+    return 0;
+}

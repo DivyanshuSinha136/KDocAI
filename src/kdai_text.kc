@@ -1,0 +1,182 @@
+//! kdai_text -- tokenizer, stop words, a light stemmer and the sentence splitter.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_util.kc";
+
+// ------------------------------------------------------------------ stop words
+var kd_stop_map: *KdMap;
+var kd_stop_text: *u8 = "a about above after again against all also am an and any are aren't as at be because been before being below between both but by can can't cannot could couldn't did didn't do does doesn't doing don't down during each few for from further had hadn't has hasn't have haven't having he he'd he'll he's her here here's hers herself him himself his how how's i i'd i'll i'm i've if in into is isn't it it's its itself let's me more most mustn't my myself no nor not of off on once only or other ought our ours ourselves out over own same shan't she she'd she'll she's should shouldn't so some such than that that's the their theirs them themselves then there there's these they they'd they'll they're they've this those through to too under until up very was wasn't we we'd we'll we're we've were weren't what what's when when's where where's which while who who's whom why why's with won't would wouldn't you you'd you'll you're you've your yours yourself yourselves may might must shall will just however thus therefore moreover although though yet via per etc";
+
+fn kd_stop_init() {
+    if kd_stop_map != null { return; }
+    kd_stop_map = kd_map_new(256);
+    let t = kd_stop_text; var i = 0; let n = strlen(t);
+    while i < n {
+        while i < n && t[i] == ' ' { i++; }
+        let a = i;
+        while i < n && t[i] != ' ' { i++; }
+        if i > a {
+            let w = kd_sub(t, a, i);
+            kd_map_add(kd_stop_map, w, 1);
+            // the tokenizer removes apostrophes, so store that form too
+            let s = sb_new(); var j = 0;
+            while w[j] != 0 { if w[j] != 39 { sb_c(s, w[j] as int); } j++; }
+            kd_map_add(kd_stop_map, sb_take(s), 1);
+            free(w);
+        }
+    }
+}
+/// is `w` (lower case, apostrophes removed) a stop word?
+fn kd_is_stop(w: *u8) -> bool { kd_stop_init(); return kd_map_has(kd_stop_map, w); }
+
+// ------------------------------------------------------------------ stemmer (suffix stripping, English)
+fn kd_has_vowel(s: *u8, n: int) -> bool {
+    for i in 0..n { let c = s[i] as int; if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' { return true; } }
+    return false;
+}
+/// A conservative stemmer: plural, -ed, -ing, -ly.  Returns a new string.
+fn kd_stem_word(w: *u8) -> *u8 {
+    var n = strlen(w);
+    if n <= 3 { return strdup(w); }
+    let s = strdup(w);
+    if kd_ends(s, "ies") && n > 4 { s[n - 3] = 'y'; s[n - 2] = 0; return s; }
+    if kd_ends(s, "sses") { s[n - 2] = 0; return s; }
+    if kd_ends(s, "ss") || kd_ends(s, "us") || kd_ends(s, "is") { return s; }
+    if kd_ends(s, "s") { s[n - 1] = 0; n--; }
+    if kd_ends(s, "ing") && n > 5 && kd_has_vowel(s, n - 3) {
+        n -= 3; s[n] = 0;
+        if n > 2 && s[n - 1] == s[n - 2] && s[n - 1] != 'l' && s[n - 1] != 's' && s[n - 1] != 'z' { n--; s[n] = 0; }
+        return s;
+    }
+    if kd_ends(s, "ed") && n > 4 && kd_has_vowel(s, n - 2) {
+        n -= 2; s[n] = 0;
+        if n > 2 && s[n - 1] == s[n - 2] && s[n - 1] != 'l' && s[n - 1] != 's' && s[n - 1] != 'z' { n--; s[n] = 0; }
+        return s;
+    }
+    if kd_ends(s, "ly") && n > 5 { s[n - 2] = 0; return s; }
+    return s;
+}
+
+// ------------------------------------------------------------------ tokenizer
+/// Split `text` into lower-case word tokens (apostrophes dropped, hyphens split).  Tokens are appended to `out`
+/// (each a new string).  `drop_stop` removes stop words, `stem` applies kd_stem_word.  Returns the number added.
+fn kd_tokenize(text: *u8, out: *Vec<*u8>, drop_stop: bool, stem: bool) -> int {
+    let start = out->n;
+    let s = sb_new(); var i = 0;
+    loop {
+        let c = text[i] as int;
+        let wc = kd_is_wordc(c);
+        let inner = c == 39 && s->len > 0 && kd_is_wordc(text[i + 1] as int);
+        if wc { sb_c(s, kd_lc(c)); }
+        else if !inner {
+            if s->len > 0 {
+                let w = strdup(s->p); s->len = 0; s->p[0] = 0;
+                if drop_stop && kd_is_stop(w) { free(w); }
+                else if stem { let st = kd_stem_word(w); free(w); out->push(st); }
+                else { out->push(w); }
+            }
+        }
+        if c == 0 { break; }
+        i++;
+    }
+    free(s->p); free(s as *u8);
+    return out->n - start;
+}
+fn kd_free_strings(v: *Vec<*u8>) { for i in 0..v->n { free(v->p[i]); } v->release(); }
+
+/// content-word tokens (stop words removed, stemmed)
+fn kd_content_tokens(text: *u8, out: *Vec<*u8>) -> int { return kd_tokenize(text, out, true, true); }
+
+// ------------------------------------------------------------------ sentence splitting
+var kd_abbr: *u8 = " mr mrs ms dr prof sr jr st vs etc eg ie fig figs no nos vol inc ltd co corp approx dept est al cf ca ed eds pp ch sec eq gen col lt sgt capt gov sen rep rev hon jan feb mar apr jun jul aug sep sept oct nov dec mt ave blvd rd u.s u.k ph.d a.m p.m e.g i.e ";
+
+/// is the word that ends at index `end` (exclusive) of `t` a known abbreviation or a single initial?
+fn kd_is_abbrev(t: *u8, end: int) -> bool {
+    var a = end;
+    while a > 0 && (kd_is_alpha(t[a - 1] as int) || t[a - 1] == '.') { a--; }
+    let len = end - a;
+    if len <= 0 { return false; }
+    if len == 1 && kd_is_upper(t[a] as int) { return true; }               // J. Smith
+    if len > 7 { return false; }
+    let w = kd_sub(t, a, end); let lw = kd_lower(w);
+    // a word such as "u.s" keeps its dots; the lookup string is " word "
+    let key = kd_cat3(" ", lw, " ");
+    let r = strstr(kd_abbr, key) >= 0;
+    free(w); free(lw); free(key);
+    return r;
+}
+
+fn kd_closer(c: int) -> bool { return c == '"' || c == 39 || c == ')' || c == ']' || c == '}' || c == '*' || c == '_'; }
+fn kd_opener(c: int) -> bool { return c == '"' || c == 39 || c == '(' || c == '[' || c == '{'; }
+
+/// Split running text into sentences (new strings appended to `out`).  Whitespace runs are collapsed.
+fn kd_split_sentences(text: *u8, out: *Vec<*u8>) -> int {
+    let n = strlen(text); let start_n = out->n;
+    let cur = sb_new(); var i = 0;
+    while i < n {
+        let c = text[i] as int;
+        if kd_is_space(c) {
+            if cur->len > 0 && cur->p[cur->len - 1] != ' ' { sb_c(cur, ' '); }
+            i++; continue;
+        }
+        sb_c(cur, c);
+        var boundary = false;
+        if c == '.' || c == '!' || c == '?' {
+            // swallow runs of terminators and closing quotes/brackets
+            var j = i + 1;
+            while j < n && (text[j] == '.' || text[j] == '!' || text[j] == '?') { sb_c(cur, text[j] as int); j++; }
+            while j < n && kd_closer(text[j] as int) { sb_c(cur, text[j] as int); j++; }
+            if j >= n { boundary = true; }
+            else if kd_is_space(text[j] as int) {
+                var k = j; while k < n && kd_is_space(text[k] as int) { k++; }
+                if k >= n { boundary = true; }
+                else {
+                    let nc = text[k] as int;
+                    let lowerNext = kd_is_lower(nc);
+                    if c == '.' && j == i + 1 {
+                        if kd_is_abbrev(text, i) { boundary = false; }
+                        else if lowerNext { boundary = false; }
+                        else { boundary = true; }
+                    } else { boundary = !lowerNext; }
+                }
+            }
+            i = j;
+            if boundary {
+                let t = kd_trim(cur->p);
+                if strlen(t) > 0 { out->push(t); } else { free(t); }
+                cur->len = 0; cur->p[0] = 0;
+            }
+            continue;
+        }
+        i++;
+    }
+    let t = kd_trim(cur->p);
+    if strlen(t) > 0 { out->push(t); } else { free(t); }
+    free(cur->p); free(cur as *u8);
+    return out->n - start_n;
+}
+
+/// Replace typographic characters (curly quotes, dashes, ellipsis, bullets, non-breaking spaces) with ASCII.  New string.
+fn kd_normalize(t: *u8) -> *u8 {
+    let n = strlen(t); let s = sb_new(); var i = 0;
+    while i < n {
+        let c = t[i] as int;
+        if c == 0xE2 && t[i + 1] == 0x80 && i + 2 < n {
+            let d = t[i + 2] as int;
+            if d == 0x98 || d == 0x99 || d == 0x9A { sb_c(s, 39); }
+            else if d == 0x9C || d == 0x9D || d == 0x9E { sb_c(s, 34); }
+            else if d == 0x93 || d == 0x94 || d == 0x90 || d == 0x91 || d == 0x92 { sb_c(s, '-'); }
+            else if d == 0xA6 { sb_s(s, "..."); }
+            else if d == 0xA2 { sb_c(s, '-'); }
+            else if d >= 0x80 && d <= 0x8A { sb_c(s, ' '); }
+            else { sb_c(s, ' '); }
+            i += 3; continue;
+        }
+        if c == 0xC2 && (t[i + 1] == 0xA0) { sb_c(s, ' '); i += 2; continue; }
+        if c == 0xC2 && (t[i + 1] == 0xAB || t[i + 1] == 0xBB) { sb_c(s, 34); i += 2; continue; }
+        if c == 0xEF && t[i + 1] == 0xBB && t[i + 2] == 0xBF { i += 3; continue; }   // byte order mark
+        if c == 13 { if t[i + 1] != 10 { sb_c(s, 10); } i++; continue; }              // CRLF -> LF
+        if c == 0 || (c < 32 && c != 10 && c != 9) { i++; continue; }
+        sb_c(s, c); i++;
+    }
+    return sb_take(s);
+}

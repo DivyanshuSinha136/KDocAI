@@ -1,0 +1,381 @@
+//! kdai_util -- foundation of KDocAI: growable vectors, strings, a string map, files, hashing, random numbers.
+//! Author: Divyanshu Sinha (MIT License)
+import "kgpu.kc";
+
+var KDAI_VERSION: *u8 = "1.0.0";
+var KDAI_NAME: *u8 = "KDocAI";
+var KDAI_SHORT: *u8 = "KDAI";
+var KDAI_AUTHOR: *u8 = "Divyanshu Sinha";
+var KDAI_GITHUB: *u8 = "github.com/DivyanshuSinha136";
+var KDAI_LICENSE: *u8 = "MIT";
+
+/// zeroed bytes as *u8
+fn kd_alloc(n: int) -> *u8 { return alloc(n) as *u8; }
+
+// ------------------------------------------------------------------ errors
+// The library never aborts: a failing function returns null / -1 and kd_error() holds the message.
+var kd_last_error: *u8;
+fn kd_set_error(msg: *u8) { kd_last_error = msg; }
+fn kd_error() -> *u8 { return kd_last_error == null ? "" : kd_last_error; }
+fn kd_clear_error() { kd_last_error = null; }
+
+// ------------------------------------------------------------------ Vec<T>
+/// A growable array.  `var v: Vec<int>; v.push(1); v.p[0]`.  Release with `free_vec`.
+struct Vec<T> { p: *T, n: int, cap: int }
+impl Vec<T> {
+    fn push(self, v: T) {
+        if self->n + 1 > self->cap {
+            let nc = self->cap == 0 ? 8 : self->cap * 2;
+            let np = alloc(nc * sizeof(T)) as *T;
+            if self->n > 0 { memcpy(np as *u8, self->p as *u8, self->n * sizeof(T)); free(self->p as *u8); }
+            self->p = np; self->cap = nc;
+        }
+        self->p[self->n] = v;
+        self->n++;
+    }
+    fn clear(self) { self->n = 0; }
+    fn release(self) { if self->p != null { free(self->p as *u8); } self->p = null; self->n = 0; self->cap = 0; }
+    fn last(self) -> T { return self->p[self->n - 1]; }
+}
+
+// ------------------------------------------------------------------ strings
+fn kd_eq(a: *u8, b: *u8) -> bool { return strcmp(a, b) == 0; }
+fn kd_is_space(c: int) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12; }
+fn kd_is_alpha(c: int) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+fn kd_is_digit(c: int) -> bool { return c >= 48 && c <= 57; }
+fn kd_is_upper(c: int) -> bool { return c >= 65 && c <= 90; }
+fn kd_is_lower(c: int) -> bool { return c >= 97 && c <= 122; }
+/// a word character: letters, digits, apostrophe/hyphen inside words are handled by the tokenizer; bytes >= 128 are UTF-8 letters
+fn kd_is_wordc(c: int) -> bool { return kd_is_alpha(c) || kd_is_digit(c) || c >= 128; }
+fn kd_lc(c: int) -> int { return (c >= 65 && c <= 90) ? c + 32 : c; }
+
+fn kd_lower(s: *u8) -> *u8 {
+    let n = strlen(s); let o = kd_alloc(n + 1);
+    for i in 0..n { o[i] = kd_lc(s[i] as int) as u8; }
+    return o;
+}
+/// copy of s[a..b)
+fn kd_sub(s: *u8, a: int, b: int) -> *u8 {
+    let n = b - a; if n <= 0 { return kd_alloc(1); }
+    let o = kd_alloc(n + 1); memcpy(o, s + a, n); return o;
+}
+fn kd_starts(s: *u8, p: *u8) -> bool { let n = strlen(p); return strncmp(s, p, n) == 0; }
+fn kd_ends(s: *u8, p: *u8) -> bool {
+    let n = strlen(s); let m = strlen(p);
+    if m > n { return false; }
+    return strcmp(s + (n - m), p) == 0;
+}
+fn kd_contains(s: *u8, p: *u8) -> bool { return strstr(s, p) >= 0; }
+/// trimmed copy
+fn kd_trim(s: *u8) -> *u8 {
+    var a = 0; var b = strlen(s);
+    while a < b && kd_is_space(s[a] as int) { a++; }
+    while b > a && kd_is_space(s[b - 1] as int) { b--; }
+    return kd_sub(s, a, b);
+}
+fn kd_cat(a: *u8, b: *u8) -> *u8 {
+    let la = strlen(a); let lb = strlen(b); let o = kd_alloc(la + lb + 1);
+    memcpy(o, a, la); memcpy(o + la, b, lb); return o;
+}
+fn kd_cat3(a: *u8, b: *u8, c: *u8) -> *u8 { let t = kd_cat(a, b); let r = kd_cat(t, c); free(t); return r; }
+/// case-insensitive substring test on ASCII
+fn kd_icontains(h: *u8, n: *u8) -> bool {
+    let a = kd_lower(h); let b = kd_lower(n);
+    let r = strstr(a, b) >= 0; free(a); free(b); return r;
+}
+/// number of whitespace separated words
+fn kd_count_words(s: *u8) -> int {
+    var n = 0; var inw = false; var i = 0;
+    while s[i] != 0 {
+        if kd_is_space(s[i] as int) { inw = false; } else if !inw { inw = true; n++; }
+        i++;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------------ string builder (over KGPU's KgSb)
+type Sb = KgSb;
+fn sb_new() -> *Sb { return kg_sb_new(); }
+fn sb_s(s: *Sb, t: *u8) { kg_sb_s(s, t); }
+fn sb_c(s: *Sb, c: int) { kg_sb_c(s, c); }
+fn sb_i(s: *Sb, v: int) { kg_sb_i(s, v); }
+fn sb_f(s: *Sb, x: float, d: int) { kg_sb_s(s, kg_fixed(x, d, 0)); }
+/// the text; the builder (not the text) is released
+fn sb_take(s: *Sb) -> *u8 { let p = s->p; free(s as *u8); return p; }
+
+fn kd_fx(x: float, d: int) -> *u8 { return kg_fixed(x, d, 0); }
+fn kd_fxw(x: float, d: int, w: int) -> *u8 { return kg_fixed(x, d, w); }
+fn kd_padr(t: *u8, w: int) -> *u8 { let s = sb_new(); sb_s(s, t); for i in strlen(t)..w { sb_c(s, ' '); } return sb_take(s); }
+fn kd_padl(t: *u8, w: int) -> *u8 { let s = sb_new(); for i in strlen(t)..w { sb_c(s, ' '); } sb_s(s, t); return sb_take(s); }
+
+/// escape for single-line storage (\n \r \t \\)
+fn kd_esc(t: *u8) -> *u8 {
+    let s = sb_new(); var i = 0;
+    while t[i] != 0 {
+        let c = t[i] as int;
+        if c == 10 { sb_s(s, "\\n"); } else if c == 13 { sb_s(s, "\\r"); } else if c == 9 { sb_s(s, "\\t"); }
+        else if c == 92 { sb_s(s, "\\\\"); } else { sb_c(s, c); }
+        i++;
+    }
+    return sb_take(s);
+}
+fn kd_unesc(t: *u8) -> *u8 {
+    let s = sb_new(); var i = 0;
+    while t[i] != 0 {
+        let c = t[i] as int;
+        if c == 92 && t[i + 1] != 0 {
+            i++; let d = t[i] as int;
+            if d == 'n' { sb_c(s, 10); } else if d == 'r' { sb_c(s, 13); } else if d == 't' { sb_c(s, 9); } else { sb_c(s, d); }
+        } else { sb_c(s, c); }
+        i++;
+    }
+    return sb_take(s);
+}
+/// JSON string literal with quotes
+fn kd_json(t: *u8) -> *u8 {
+    let s = sb_new(); sb_c(s, '"'); var i = 0;
+    while t[i] != 0 {
+        let c = t[i] as int;
+        if c == 34 || c == 92 { sb_c(s, 92); sb_c(s, c); }
+        else if c == 10 { sb_s(s, "\\n"); } else if c == 13 { sb_s(s, "\\r"); } else if c == 9 { sb_s(s, "\\t"); }
+        else if c < 32 { sb_c(s, ' '); } else { sb_c(s, c); }
+        i++;
+    }
+    sb_c(s, '"');
+    return sb_take(s);
+}
+
+// ------------------------------------------------------------------ hashing and random numbers
+fn kd_hash_bytes(s: *u8, n: int, seed: int) -> int {
+    var h = 0xcbf29ce484222325 ^ seed;
+    for i in 0..n { h = wrapping_mul(h ^ (s[i] as int), 0x100000001b3); }
+    h = h ^ (h >>> 29); h = wrapping_mul(h, 0xbf58476d1ce4e5b9 as int); h = h ^ (h >>> 32);
+    return h & 0x7FFFFFFFFFFFFFFF;
+}
+fn kd_hash(s: *u8) -> int { return kd_hash_bytes(s, strlen(s), 0); }
+
+/// xorshift64* generator that does not touch the global rand() state
+struct KdRng { s: int }
+impl KdRng {
+    fn seed(self, v: int) { self->s = wrapping_mul(v, 0x1E3779B97F4A7C15) ^ 0x1234567; if self->s == 0 { self->s = 88172645463325252; } }
+    fn next(self) -> int {
+        var x = self->s;
+        x = x ^ (x >>> 12); x = x ^ (x << 25); x = x ^ (x >>> 27);
+        self->s = x;
+        return wrapping_mul(x, 2685821657736338717) >>> 11;
+    }
+    /// uniform in [0, 1)
+    fn unit(self) -> float { return (self->next() & 0xFFFFFFFFFFFFF) as float / 4503599627370496.0; }
+    fn below(self, n: int) -> int { if n <= 0 { return 0; } return self->next() % n; }
+    /// standard normal (Box-Muller)
+    fn normal(self) -> float {
+        var u = self->unit(); if u < 1.0e-12 { u = 1.0e-12; }
+        let v = self->unit();
+        return sqrt(-2.0 * log(u)) * cos(2.0 * M_PI * v);
+    }
+}
+
+// ------------------------------------------------------------------ string -> int map (open addressing)
+struct KdMap { keys: **u8, vals: *int, cap: int, n: int }
+fn kd_map_new(cap: int) -> *KdMap {
+    var c = 16; while c < cap * 2 { c = c * 2; }
+    let m = alloc(sizeof(KdMap)) as *KdMap;
+    m->cap = c; m->keys = alloc(c * 8) as **u8; m->vals = alloc(c * 8) as *int; m->n = 0;
+    return m;
+}
+fn kd_map_slot(m: *KdMap, key: *u8) -> int {
+    var i = kd_hash(key) % m->cap;
+    while m->keys[i] != null {
+        if strcmp(m->keys[i], key) == 0 { return i; }
+        i = (i + 1) % m->cap;
+    }
+    return i;
+}
+fn kd_map_grow(m: *KdMap) {
+    let oc = m->cap; let ok = m->keys; let ov = m->vals;
+    m->cap = oc * 2; m->keys = alloc(m->cap * 8) as **u8; m->vals = alloc(m->cap * 8) as *int; m->n = 0;
+    for i in 0..oc { if ok[i] != null { let s = kd_map_slot(m, ok[i]); m->keys[s] = ok[i]; m->vals[s] = ov[i]; m->n++; } }
+    free(ok as *u8); free(ov as *u8);
+}
+/// add `delta` to key (the key is copied when new); returns the new value
+fn kd_map_add(m: *KdMap, key: *u8, delta: int) -> int {
+    if ((m->n + 1) * 2 > m->cap) { kd_map_grow(m); }
+    let s = kd_map_slot(m, key);
+    if m->keys[s] == null { m->keys[s] = strdup(key); m->vals[s] = 0; m->n++; }
+    m->vals[s] += delta;
+    return m->vals[s];
+}
+fn kd_map_get(m: *KdMap, key: *u8) -> int {
+    let s = kd_map_slot(m, key);
+    if m->keys[s] == null { return 0; }
+    return m->vals[s];
+}
+fn kd_map_has(m: *KdMap, key: *u8) -> bool { return m->keys[kd_map_slot(m, key)] != null; }
+fn kd_map_free(m: *KdMap) {
+    for i in 0..m->cap { if m->keys[i] != null { free(m->keys[i]); } }
+    free(m->keys as *u8); free(m->vals as *u8); free(m as *u8);
+}
+
+// ------------------------------------------------------------------ files and directories (libc, loaded at run time)
+#ifdef __WINDOWS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "msvcrt.dll";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+extern fn fclose(f: *u8) -> int from "msvcrt.dll";
+extern fn _mkdir(p: *u8) -> int from "msvcrt.dll";
+extern fn remove(p: *u8) -> int from "msvcrt.dll";
+fn kd_mkdir1(p: *u8) -> int { return _mkdir(p); }
+#else
+#ifdef __MACOS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8;
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int;
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int;
+extern fn fclose(f: *u8) -> int;
+extern fn mkdir(p: *u8, mode: int) -> int;
+extern fn remove(p: *u8) -> int;
+extern fn opendir(p: *u8) -> *u8;
+extern fn readdir(d: *u8) -> *u8;
+extern fn closedir(d: *u8) -> int;
+fn kd_mkdir1(p: *u8) -> int { return mkdir(p, 493); }
+const KD_DIRENT_NAME = 21;
+#else
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "libc.so.6";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+extern fn fclose(f: *u8) -> int from "libc.so.6";
+extern fn mkdir(p: *u8, mode: int) -> int from "libc.so.6";
+extern fn remove(p: *u8) -> int from "libc.so.6";
+extern fn opendir(p: *u8) -> *u8 from "libc.so.6";
+extern fn readdir(d: *u8) -> *u8 from "libc.so.6";
+extern fn closedir(d: *u8) -> int from "libc.so.6";
+fn kd_mkdir1(p: *u8) -> int { return mkdir(p, 493); }
+const KD_DIRENT_NAME = 19;
+#endif
+#endif
+
+/// Read a whole file.  Returns a NUL terminated buffer (null on failure); *len receives the byte count.
+fn kd_read_file(path: *u8, len: *int) -> *u8 {
+    let f = fopen(path, "rb");
+    if f == null { kd_set_error(kd_cat("cannot open ", path)); return null; }
+    var cap = 65536; var n = 0;
+    var buf = kd_alloc(cap + 1);
+    loop {
+        if n + 32768 > cap {
+            let nc = cap * 2; let nb = kd_alloc(nc + 1);
+            memcpy(nb, buf, n); free(buf); buf = nb; cap = nc;
+        }
+        let r = fread(buf + n, 1, 32768, f);
+        if r <= 0 { break; }
+        n += r;
+    }
+    fclose(f);
+    buf[n] = 0;
+    if len != null { *len = n; }
+    return buf;
+}
+fn kd_write_file(path: *u8, data: *u8, n: int) -> bool {
+    let f = fopen(path, "wb");
+    if f == null { kd_set_error(kd_cat("cannot write ", path)); return false; }
+    let w = n > 0 ? fwrite(data, 1, n, f) : 0;
+    fclose(f);
+    return w == n;
+}
+fn kd_write_text(path: *u8, text: *u8) -> bool { return kd_write_file(path, text, strlen(text)); }
+fn kd_file_exists(path: *u8) -> bool { let f = fopen(path, "rb"); if f == null { return false; } fclose(f); return true; }
+fn kd_delete_file(path: *u8) -> bool { return remove(path) == 0; }
+fn kd_mkdir(path: *u8) -> bool { return kd_mkdir1(path) == 0; }
+fn kd_getenv(name: *u8) -> *u8 { return kg_getenv(name); }
+
+/// Join two path parts with '/'.
+fn kd_join(a: *u8, b: *u8) -> *u8 {
+    let n = strlen(a);
+    if n == 0 { return strdup(b); }
+    if a[n - 1] == '/' || a[n - 1] == 92 { return kd_cat(a, b); }
+    return kd_cat3(a, "/", b);
+}
+/// file name without directory
+fn kd_basename(p: *u8) -> *u8 {
+    var i = strlen(p);
+    while i > 0 && p[i - 1] != '/' && p[i - 1] != 92 { i--; }
+    return strdup(p + i);
+}
+/// file name without its last extension
+fn kd_stem(p: *u8) -> *u8 {
+    let b = kd_basename(p); let d = strrchr(b, '.');
+    if d <= 0 { return b; }
+    let r = kd_sub(b, 0, d); free(b); return r;
+}
+/// lower-case extension without the dot ("" when there is none)
+fn kd_ext(p: *u8) -> *u8 {
+    let b = kd_basename(p); let d = strrchr(b, '.');
+    if d < 0 { free(b); return kd_alloc(1); }
+    let r = kd_lower(b + d + 1); free(b); return r;
+}
+
+#ifdef __WINDOWS__
+fn kd_list_dir(path: *u8, out: *Vec<*u8>) -> int { kd_set_error("directory listing needs a manifest file on Windows"); return -1; }
+#else
+/// Names (not paths) of the entries of a directory, sorted.  Returns the count or -1.
+fn kd_list_dir(path: *u8, out: *Vec<*u8>) -> int {
+    let d = opendir(path);
+    if d == null { kd_set_error(kd_cat("cannot open directory ", path)); return -1; }
+    loop {
+        let e = readdir(d);
+        if e == null { break; }
+        let name = e + KD_DIRENT_NAME;
+        if name[0] == '.' { continue; }
+        out->push(strdup(name));
+    }
+    closedir(d);
+    // insertion sort keeps listings reproducible
+    for i in 1..out->n {
+        let k = out->p[i]; var j = i - 1;
+        while j >= 0 && strcmp(out->p[j], k) > 0 { out->p[j + 1] = out->p[j]; j--; }
+        out->p[j + 1] = k;
+    }
+    return out->n;
+}
+#endif
+
+/// Home of KDocAI's per-user state: $KDAI_HOME, else $HOME/.kdocai, else ./.kdocai
+fn kd_home() -> *u8 {
+    let e = kd_getenv("KDAI_HOME");
+    if e != null && e[0] != 0 { return strdup(e); }
+    let h = kd_getenv("HOME");
+    if h != null && h[0] != 0 { return kd_join(h, ".kdocai"); }
+    let u = kd_getenv("USERPROFILE");
+    if u != null && u[0] != 0 { return kd_join(u, ".kdocai"); }
+    return strdup(".kdocai");
+}
+
+fn kd_now() -> float { return kg_now(); }
+/// seconds since 1970 as an integer (session stamps)
+fn kd_epoch() -> int { return time(); }
+
+// ------------------------------------------------------------------ small math helpers
+fn kd_fmin(a: float, b: float) -> float { return a < b ? a : b; }
+fn kd_fmax(a: float, b: float) -> float { return a > b ? a : b; }
+fn kd_fclamp(x: float, lo: float, hi: float) -> float { return x < lo ? lo : (x > hi ? hi : x); }
+fn kd_imin(a: int, b: int) -> int { return a < b ? a : b; }
+fn kd_imax(a: int, b: int) -> int { return a > b ? a : b; }
+
+#ifdef __WINDOWS__
+extern fn _isatty(fd: int) -> int from "msvcrt.dll";
+fn kd_isatty(fd: int) -> bool { return _isatty(fd) != 0; }
+#else
+#ifdef __MACOS__
+extern fn isatty(fd: int) -> int;
+#else
+extern fn isatty(fd: int) -> int from "libc.so.6";
+#endif
+fn kd_isatty(fd: int) -> bool { return isatty(fd) != 0; }
+#endif
+
+/// all of standard input
+fn kd_read_stdin() -> *u8 {
+    let o = sb_new();
+    loop { let l = input(""); if l == null { break; } sb_s(o, l); sb_c(o, '\n'); }
+    return sb_take(o);
+}
+
+fn eprintln(s: *u8) { eprintf("%s\n", s); }

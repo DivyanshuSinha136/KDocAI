@@ -1,0 +1,207 @@
+//! kdai_model -- the KDAI-Net salience model: a hashed word embedding, a hidden layer that also reads the hand-made
+//! sentence features, and a sigmoid output.  Parameters live on the host (KdModel, what is saved) and on the device (KdNet,
+//! what computes).  The .kdm file format is documented in docs/KDocAI.md.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_features.kc";
+
+const KDM_MAGIC = 0x314D444B;          // "KDM1"
+const KDM_FORMAT = 1;
+
+struct KdModel {
+    V: int, D: int, H: int, K: int,
+    trained: int, epochs: int, docs: int, sents: int, seed: int, created: int,
+    val_r1: float,                      // ROUGE-1 F1 on the validation split at the best epoch
+    name: u8[64],
+    E: *f32,                            // V x D
+    W1: *f32,                           // D x H
+    U1: *f32,                           // K x H
+    b1: *f32,                           // H
+    w2: *f32,                           // H
+    b2: *f32                            // 1
+}
+
+fn kd_model_nparams(m: *KdModel) -> int { return m->V * m->D + m->D * m->H + m->K * m->H + m->H + m->H + 1; }
+
+/// A fresh randomly initialised model.  `trained` stays 0 until the trainer has run.
+fn kd_model_new(V: int, D: int, H: int, seed: int) -> *KdModel {
+    let m = alloc(sizeof(KdModel)) as *KdModel;
+    m->V = V; m->D = D; m->H = H; m->K = KD_K; m->seed = seed; m->trained = 0; m->created = kd_epoch();
+    m->E = alloc(V * D * 4) as *f32; m->W1 = alloc(D * H * 4) as *f32; m->U1 = alloc(KD_K * H * 4) as *f32;
+    m->b1 = alloc(H * 4) as *f32; m->w2 = alloc(H * 4) as *f32; m->b2 = alloc(4) as *f32;
+    var r: KdRng; r.seed(seed);
+    let se = 1.0 / sqrt(D as float);
+    for i in 0..V * D { m->E[i] = (r.normal() * se) as f32; }
+    let s1 = sqrt(6.0 / (D + H) as float);
+    for i in 0..D * H { m->W1[i] = ((r.unit() * 2.0 - 1.0) * s1) as f32; }
+    let s2 = sqrt(6.0 / (KD_K + H) as float);
+    for i in 0..KD_K * H { m->U1[i] = ((r.unit() * 2.0 - 1.0) * s2) as f32; }
+    let s3 = sqrt(6.0 / (H + 1) as float);
+    for i in 0..H { m->w2[i] = ((r.unit() * 2.0 - 1.0) * s3) as f32; }
+    kd_model_set_name(m, "kdai-net");
+    return m;
+}
+fn kd_model_free(m: *KdModel) {
+    if m == null { return; }
+    free(m->E as *u8); free(m->W1 as *u8); free(m->U1 as *u8); free(m->b1 as *u8); free(m->w2 as *u8); free(m->b2 as *u8);
+    free(m as *u8);
+}
+fn kd_model_set_name(m: *KdModel, n: *u8) { memset(&m->name[0], 0, 64); let l = kd_imin(strlen(n), 63); memcpy(&m->name[0], n, l); }
+
+// ------------------------------------------------------------------ .kdm files
+fn kd_model_hash(m: *KdModel) -> int {
+    var h = 0;
+    h = h ^ kd_hash_bytes(m->E as *u8, m->V * m->D * 4, 1);
+    h = h ^ kd_hash_bytes(m->W1 as *u8, m->D * m->H * 4, 2);
+    h = h ^ kd_hash_bytes(m->U1 as *u8, m->K * m->H * 4, 3);
+    h = h ^ kd_hash_bytes(m->b1 as *u8, m->H * 4, 4);
+    h = h ^ kd_hash_bytes(m->w2 as *u8, m->H * 4, 5);
+    h = h ^ kd_hash_bytes(m->b2 as *u8, 4, 6);
+    return h;
+}
+
+fn kd_model_save(m: *KdModel, path: *u8) -> bool {
+    let hdr = 16 * 8 + 64;
+    let total = hdr + kd_model_nparams(m) * 4 + 8;
+    let buf = kd_alloc(total);
+    var o = 0;
+    kg_w64(buf, o, KDM_MAGIC); o += 8;
+    kg_w64(buf, o, KDM_FORMAT); o += 8;
+    kg_w64(buf, o, m->V); o += 8; kg_w64(buf, o, m->D); o += 8; kg_w64(buf, o, m->H); o += 8; kg_w64(buf, o, m->K); o += 8;
+    kg_w64(buf, o, m->trained); o += 8; kg_w64(buf, o, m->epochs); o += 8; kg_w64(buf, o, m->docs); o += 8; kg_w64(buf, o, m->sents); o += 8;
+    kg_w64(buf, o, m->seed); o += 8; kg_w64(buf, o, m->created); o += 8;
+    kg_w64(buf, o, (m->val_r1 * 1.0e6) as int); o += 8;
+    kg_w64(buf, o, 0); o += 8; kg_w64(buf, o, 0); o += 8; kg_w64(buf, o, 0); o += 8;
+    memcpy(buf + o, &m->name[0], 64); o += 64;
+    memcpy(buf + o, m->E as *u8, m->V * m->D * 4); o += m->V * m->D * 4;
+    memcpy(buf + o, m->W1 as *u8, m->D * m->H * 4); o += m->D * m->H * 4;
+    memcpy(buf + o, m->U1 as *u8, m->K * m->H * 4); o += m->K * m->H * 4;
+    memcpy(buf + o, m->b1 as *u8, m->H * 4); o += m->H * 4;
+    memcpy(buf + o, m->w2 as *u8, m->H * 4); o += m->H * 4;
+    memcpy(buf + o, m->b2 as *u8, 4); o += 4;
+    kg_w64(buf, o, kd_model_hash(m)); o += 8;
+    let ok = kd_write_file(path, buf, o);
+    free(buf);
+    return ok;
+}
+
+fn kd_model_load(path: *u8) -> *KdModel {
+    var n = 0;
+    let buf = kd_read_file(path, &n);
+    if buf == null { return null; }
+    if n < 16 * 8 + 64 + 8 || kg_r64(buf, 0) != KDM_MAGIC { kd_set_error(kd_cat("not a KDocAI model: ", path)); free(buf); return null; }
+    if kg_r64(buf, 8) != KDM_FORMAT { kd_set_error("unsupported model format version"); free(buf); return null; }
+    let V = kg_r64(buf, 16); let D = kg_r64(buf, 24); let H = kg_r64(buf, 32); let K = kg_r64(buf, 40);
+    if V < 16 || V > 1048576 || D < 1 || D > 4096 || H < 1 || H > 8192 || K != KD_K { kd_set_error("model dimensions are invalid"); free(buf); return null; }
+    let m = kd_model_new(1, 1, 1, 1);              // placeholder, replaced below
+    kd_model_free(m);
+    let mm = alloc(sizeof(KdModel)) as *KdModel;
+    mm->V = V; mm->D = D; mm->H = H; mm->K = K;
+    let need = 16 * 8 + 64 + (V * D + D * H + K * H + H + H + 1) * 4 + 8;
+    if n != need { kd_set_error("model file is truncated or has extra data"); free(buf); free(mm as *u8); return null; }
+    mm->trained = kg_r64(buf, 48); mm->epochs = kg_r64(buf, 56); mm->docs = kg_r64(buf, 64); mm->sents = kg_r64(buf, 72);
+    mm->seed = kg_r64(buf, 80); mm->created = kg_r64(buf, 88); mm->val_r1 = kg_r64(buf, 96) as float / 1.0e6;
+    var o = 16 * 8;
+    memcpy(&mm->name[0], buf + o, 64); mm->name[63] = 0; o += 64;
+    mm->E = alloc(V * D * 4) as *f32; mm->W1 = alloc(D * H * 4) as *f32; mm->U1 = alloc(K * H * 4) as *f32;
+    mm->b1 = alloc(H * 4) as *f32; mm->w2 = alloc(H * 4) as *f32; mm->b2 = alloc(4) as *f32;
+    memcpy(mm->E as *u8, buf + o, V * D * 4); o += V * D * 4;
+    memcpy(mm->W1 as *u8, buf + o, D * H * 4); o += D * H * 4;
+    memcpy(mm->U1 as *u8, buf + o, K * H * 4); o += K * H * 4;
+    memcpy(mm->b1 as *u8, buf + o, H * 4); o += H * 4;
+    memcpy(mm->w2 as *u8, buf + o, H * 4); o += H * 4;
+    memcpy(mm->b2 as *u8, buf + o, 4); o += 4;
+    let want = kg_r64(buf, o);
+    free(buf);
+    if want != kd_model_hash(mm) { kd_set_error("model checksum mismatch (file is damaged)"); kd_model_free(mm); return null; }
+    return mm;
+}
+
+fn kd_model_describe(m: *KdModel) -> *u8 {
+    let s = sb_new();
+    sb_s(s, "name "); sb_s(s, &m->name[0]);
+    sb_s(s, " | buckets "); sb_i(s, m->V); sb_s(s, " | embed "); sb_i(s, m->D); sb_s(s, " | hidden "); sb_i(s, m->H);
+    sb_s(s, " | params "); sb_i(s, kd_model_nparams(m));
+    if m->trained != 0 {
+        sb_s(s, " | trained "); sb_i(s, m->epochs); sb_s(s, " epochs on "); sb_i(s, m->docs); sb_s(s, " docs / "); sb_i(s, m->sents);
+        sb_s(s, " sentences, validation ROUGE-1 "); sb_f(s, m->val_r1, 3);
+    } else { sb_s(s, " | untrained"); }
+    return sb_take(s);
+}
+
+// ------------------------------------------------------------------ the device copy
+struct KdNet { dev: *KdDev, m: *KdModel, E: *KdMat, W1: *KdMat, U1: *KdMat, b1: *KdMat, w2: *KdMat, b2: *KdMat }
+
+fn kd_net_new(dev: *KdDev, m: *KdModel) -> *KdNet {
+    let n = alloc(sizeof(KdNet)) as *KdNet;
+    n->dev = dev; n->m = m;
+    n->E = kd_mat_from(dev, m->E, m->V, m->D);
+    n->W1 = kd_mat_from(dev, m->W1, m->D, m->H);
+    n->U1 = kd_mat_from(dev, m->U1, m->K, m->H);
+    n->b1 = kd_mat_from(dev, m->b1, 1, m->H);
+    n->w2 = kd_mat_from(dev, m->w2, m->H, 1);
+    n->b2 = kd_mat_from(dev, m->b2, 1, 1);
+    return n;
+}
+/// copy the (possibly trained) device parameters back into the host model
+fn kd_net_sync_host(n: *KdNet) {
+    kd_dev_sync(n->dev);
+    kd_mat_get(n->E, n->m->E); kd_mat_get(n->W1, n->m->W1); kd_mat_get(n->U1, n->m->U1);
+    kd_mat_get(n->b1, n->m->b1); kd_mat_get(n->w2, n->m->w2); kd_mat_get(n->b2, n->m->b2);
+}
+fn kd_net_free(n: *KdNet) {
+    if n == null { return; }
+    kd_mat_free(n->E); kd_mat_free(n->W1); kd_mat_free(n->U1); kd_mat_free(n->b1); kd_mat_free(n->w2); kd_mat_free(n->b2);
+    free(n as *u8);
+}
+
+/// Forward pass for `cnt` rows given as dense X (cnt x V) and features F (cnt x K).
+/// Outputs (host, caller-allocated): p[cnt] probabilities, Z[cnt x D] sentence embeddings (Z may be null).
+fn kd_net_forward(n: *KdNet, Xh: *f32, Fh: *f32, cnt: int, p: *f32, Zout: *f32) {
+    let m = n->m; let dev = n->dev;
+    let X = kd_mat_from(dev, Xh, cnt, m->V);
+    let F = kd_mat_from(dev, Fh, cnt, m->K);
+    let Z = kd_mat_new(dev, cnt, m->D);
+    let A = kd_mat_new(dev, cnt, m->H);
+    let s = kd_mat_new(dev, cnt, 1);
+    kd_gemm(Z, X, n->E, 0, 0, 1.0, 0.0, null);
+    kd_gemm(A, Z, n->W1, 0, 0, 1.0, 0.0, n->b1);
+    kd_gemm(A, F, n->U1, 0, 0, 1.0, 1.0, null);
+    kd_unary(KD_U_RELU, A, A);
+    kd_gemm(s, A, n->w2, 0, 0, 1.0, 0.0, n->b2);
+    kd_unary(KD_U_SIGMOID, s, s);
+    kd_dev_sync(dev);
+    kd_mat_get(s, p);
+    if Zout != null { kd_mat_get(Z, Zout); }
+    kd_mat_free(X); kd_mat_free(F); kd_mat_free(Z); kd_mat_free(A); kd_mat_free(s);
+}
+
+/// Score an analysis with the model: fills an->pm, blends the learned embedding into an->sim, sets an->score.
+fn kd_net_score(n: *KdNet, an: *KdAn, cfg: *KdCfg) {
+    let S = an->S; if S == 0 { return; }
+    let m = n->m; let dev = n->dev;
+    let Xh = alloc(S * m->V * 4) as *f32;
+    kd_densify(an, 0, S, Xh);
+    let Z = alloc(S * m->D * 4) as *f32;
+    kd_net_forward(n, Xh, an->F, S, an->pm, Z);
+    free(Xh as *u8);
+    if m->trained != 0 && cfg->embed_weight > 0.0 {
+        // cosine similarity of the learned embeddings, blended into the lexical similarity
+        for i in 0..S {
+            var nr = 0.0; for d in 0..m->D { let v = Z[i * m->D + d] as float; nr += v * v; }
+            nr = sqrt(nr); if nr < 1.0e-9 { nr = 1.0; }
+            for d in 0..m->D { Z[i * m->D + d] = (Z[i * m->D + d] as float / nr) as f32; }
+        }
+        let Zm = kd_mat_from(dev, Z, S, m->D);
+        let G = kd_mat_new(dev, S, S);
+        kd_gemm(G, Zm, Zm, 0, 1, 1.0, 0.0, null);
+        kd_dev_sync(dev);
+        let Gh = kd_mat_host(G);
+        let w = cfg->embed_weight as f32;
+        for i in 0..S { for j in 0..S { if i != j { an->sim[i * S + j] = (1.0 - w) * an->sim[i * S + j] + w * kd_fclamp(Gh[i * S + j] as float, 0.0, 1.0) as f32; } } }
+        free(Gh as *u8); kd_mat_free(Zm); kd_mat_free(G);
+    }
+    free(Z as *u8);
+    an->scored = true;
+    let w = (m->trained != 0 ? cfg->model_weight : 0.0) as f32;
+    for i in 0..S { an->score[i] = w * an->pm[i] + (1.0 - w) * an->heur[i]; }
+}

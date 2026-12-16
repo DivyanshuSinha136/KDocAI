@@ -1,0 +1,442 @@
+//! kdai_train -- training KDAI-Net on the GPU.  Forward, hand-derived backward pass and Adam all run as KGPU matrix
+//! operations (gemm, element-wise maps, reductions).  Supervised mode learns from (document, reference summary) pairs;
+//! pseudo mode distils the hand-made salience score; feedback mode fine-tunes on sentences a user liked or disliked.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_summ.kc";
+
+struct KdTrainCfg {
+    epochs: int, batch: int, patience: int, seed: int,
+    lr: float, wd: float, val_frac: float,
+    V: int, D: int, H: int,
+    pseudo: bool,            // no reference summaries: distil the heuristic salience instead
+    fresh: bool,             // ignore an already trained model and start from random weights
+    verbose: bool
+}
+fn kd_train_defaults() -> KdTrainCfg {
+    var t: KdTrainCfg;
+    t.epochs = 40; t.batch = 64; t.patience = 8; t.seed = 17; t.lr = 0.01; t.wd = 1.0e-4; t.val_frac = 0.2;
+    t.V = KD_DEFAULT_V; t.D = KD_DEFAULT_D; t.H = KD_DEFAULT_H;
+    t.pseudo = false; t.fresh = false; t.verbose = true;
+    return t;
+}
+
+// ------------------------------------------------------------------ training rows
+/// Rows (one per sentence) in CSR form plus features, targets and weights.
+struct KdData {
+    V: int, n: int,
+    rp: Vec<int>, ci: Vec<int>, cv: Vec<float>,
+    F: Vec<float>, y: Vec<float>, w: Vec<float>
+}
+fn kd_data_init(d: *KdData, V: int) { d->V = V; d->n = 0; d->rp.push(0); }
+fn kd_data_free(d: *KdData) { d->rp.release(); d->ci.release(); d->cv.release(); d->F.release(); d->y.release(); d->w.release(); }
+
+/// append every sentence of an analysis; y and w have an->S entries
+fn kd_data_add(d: *KdData, an: *KdAn, y: *float, w: *float) {
+    for i in 0..an->S {
+        for p in an->rp[i]..an->rp[i + 1] { d->ci.push(an->ci[p]); d->cv.push(an->cv[p] as float); }
+        d->rp.push(d->ci.n);
+        for k in 0..KD_K { d->F.push(an->F[i * KD_K + k] as float); }
+        d->y.push(y[i]); d->w.push(w[i]);
+        d->n++;
+    }
+}
+
+/// Supervised targets for the sentences of an analysis: how much of each sentence is covered by the reference summary
+/// (unigram and bigram precision on stems), mixed with the sentence's rank inside the document.
+fn kd_labels(an: *KdAn, ref: *u8, y: *float) {
+    let S = an->S;
+    var rt: Vec<*u8>;
+    kd_content_tokens(ref, &rt);
+    let r1 = kd_map_new(rt.n + 8); let r2 = kd_map_new(rt.n + 8);
+    for i in 0..rt.n {
+        kd_map_add(r1, rt.p[i], 1);
+        if i + 1 < rt.n { let b = kd_cat3(rt.p[i], " ", rt.p[i + 1]); kd_map_add(r2, b, 1); free(b); }
+    }
+    var lo = 1.0e30; var hi = -1.0e30;
+    for i in 0..S {
+        var st: Vec<*u8>;
+        kd_content_tokens(an->doc->sents.p[an->idx[i]].text, &st);
+        var h1 = 0; var h2 = 0; var n2 = 0;
+        for t in 0..st.n {
+            if kd_map_has(r1, st.p[t]) { h1++; }
+            if t + 1 < st.n {
+                n2++;
+                let b = kd_cat3(st.p[t], " ", st.p[t + 1]);
+                if kd_map_has(r2, b) { h2++; }
+                free(b);
+            }
+        }
+        let p1 = st.n > 0 ? h1 as float / st.n as float : 0.0;
+        let p2 = n2 > 0 ? h2 as float / n2 as float : p1;
+        y[i] = 0.6 * p1 + 0.4 * p2;
+        if y[i] < lo { lo = y[i]; } if y[i] > hi { hi = y[i]; }
+        kd_free_strings(&st);
+    }
+    let span = hi - lo;
+    for i in 0..S { y[i] = 0.5 * y[i] + 0.5 * (span > 1.0e-9 ? (y[i] - lo) / span : 0.0); }
+    kd_free_strings(&rt); kd_map_free(r1); kd_map_free(r2);
+}
+
+// ------------------------------------------------------------------ the trainer
+struct KdTrainer {
+    net: *KdNet, dev: *KdDev, m: *KdModel,
+    B: int, lr: float, wd: float, t: int,
+    X: *KdMat, F: *KdMat, Z: *KdMat, A: *KdMat, s: *KdMat, y: *KdMat, w: *KdMat, ds: *KdMat,
+    dH: *KdMat, mask: *KdMat, dZ: *KdMat,
+    g: int[6], mo: int[6], ve: int[6], u: int[6],     // KdMat pointers: gradients, Adam moments, scratch
+    ps: int[6],                                        // parameters (aliases of the net)
+    xh: *f32, fh: *f32, yh: *f32, wh: *f32, ph: *f32
+}
+
+fn kd_trainer_new(net: *KdNet, B: int, lr: float, wd: float) -> *KdTrainer {
+    let t = alloc(sizeof(KdTrainer)) as *KdTrainer;
+    let m = net->m; let dev = net->dev;
+    t->net = net; t->dev = dev; t->m = m; t->B = B; t->lr = lr; t->wd = wd; t->t = 0;
+    t->X = kd_mat_new(dev, B, m->V); t->F = kd_mat_new(dev, B, m->K); t->Z = kd_mat_new(dev, B, m->D);
+    t->A = kd_mat_new(dev, B, m->H); t->s = kd_mat_new(dev, B, 1); t->y = kd_mat_new(dev, B, 1); t->w = kd_mat_new(dev, B, 1);
+    t->ds = kd_mat_new(dev, B, 1); t->dH = kd_mat_new(dev, B, m->H); t->mask = kd_mat_new(dev, B, m->H); t->dZ = kd_mat_new(dev, B, m->D);
+    t->ps[0] = net->E as int; t->ps[1] = net->W1 as int; t->ps[2] = net->U1 as int; t->ps[3] = net->b1 as int; t->ps[4] = net->w2 as int; t->ps[5] = net->b2 as int;
+    for i in 0..6 {
+        let pr = (t->ps[i] as *KdMat)->r; let pc = (t->ps[i] as *KdMat)->c;
+        t->g[i] = kd_mat_new(dev, pr, pc) as int; t->mo[i] = kd_mat_new(dev, pr, pc) as int;
+        t->ve[i] = kd_mat_new(dev, pr, pc) as int; t->u[i] = kd_mat_new(dev, pr, pc) as int;
+    }
+    t->xh = alloc(B * m->V * 4) as *f32; t->fh = alloc(B * m->K * 4) as *f32;
+    t->yh = alloc(B * 4) as *f32; t->wh = alloc(B * 4) as *f32; t->ph = alloc(B * 4) as *f32;
+    return t;
+}
+fn kd_trainer_free(t: *KdTrainer) {
+    kd_mat_free(t->X); kd_mat_free(t->F); kd_mat_free(t->Z); kd_mat_free(t->A); kd_mat_free(t->s); kd_mat_free(t->y);
+    kd_mat_free(t->w); kd_mat_free(t->ds); kd_mat_free(t->dH); kd_mat_free(t->mask); kd_mat_free(t->dZ);
+    for i in 0..6 { kd_mat_free(t->g[i] as *KdMat); kd_mat_free(t->mo[i] as *KdMat); kd_mat_free(t->ve[i] as *KdMat); kd_mat_free(t->u[i] as *KdMat); }
+    free(t->xh as *u8); free(t->fh as *u8); free(t->yh as *u8); free(t->wh as *u8); free(t->ph as *u8);
+    free(t as *u8);
+}
+
+fn kd_adam(t: *KdTrainer, i: int) {
+    let b1 = 0.9; let b2 = 0.999; let eps = 1.0e-8;
+    let p = t->ps[i] as *KdMat; let g = t->g[i] as *KdMat; let mo = t->mo[i] as *KdMat; let ve = t->ve[i] as *KdMat; let u = t->u[i] as *KdMat;
+    if i != 3 && i != 5 { kd_axpy(g, p, t->wd); }                      // L2 on weights, not on biases
+    kd_scale_add(mo, mo, b1, 0.0); kd_axpy(mo, g, 1.0 - b1);
+    kd_scale_add(ve, ve, b2, 0.0); kd_unary(KD_U_SQUARE, u, g); kd_axpy(ve, u, 1.0 - b2);
+    kd_unary(KD_U_SQRT, u, ve); kd_scale_add(u, u, 1.0, eps); kd_unary(KD_U_RECIP, u, u);
+    kd_binary(KD_B_MUL, u, mo, u);
+    let tt = t->t as float;
+    let lrt = t->lr * sqrt(1.0 - pow(b2, tt)) / (1.0 - pow(b1, tt));
+    kd_axpy(p, u, -lrt);
+}
+
+/// One optimisation step on rows `rows[0..cnt)` of `d` (cnt <= B).  Returns the weighted mean binary cross-entropy.
+fn kd_train_step(t: *KdTrainer, d: *KdData, rows: *int, cnt: int) -> float {
+    let m = t->m; let B = t->B; let V = m->V;
+    memset(t->xh as *u8, 0, B * V * 4); memset(t->fh as *u8, 0, B * m->K * 4);
+    memset(t->yh as *u8, 0, B * 4); memset(t->wh as *u8, 0, B * 4);
+    var sw = 0.0;
+    for r in 0..cnt {
+        let i = rows[r];
+        for p in d->rp.p[i]..d->rp.p[i + 1] { t->xh[r * V + d->ci.p[p]] = d->cv.p[p] as f32; }
+        for k in 0..m->K { t->fh[r * m->K + k] = d->F.p[i * m->K + k] as f32; }
+        t->yh[r] = d->y.p[i] as f32; t->wh[r] = d->w.p[i] as f32; sw += d->w.p[i];
+    }
+    if sw <= 0.0 { return 0.0; }
+    t->t++;
+    kd_mat_set(t->X, t->xh); kd_mat_set(t->F, t->fh); kd_mat_set(t->y, t->yh); kd_mat_set(t->w, t->wh);
+    let n = t->net;
+    // forward
+    kd_gemm(t->Z, t->X, n->E, 0, 0, 1.0, 0.0, null);
+    kd_gemm(t->A, t->Z, n->W1, 0, 0, 1.0, 0.0, n->b1);
+    kd_gemm(t->A, t->F, n->U1, 0, 0, 1.0, 1.0, null);
+    kd_unary(KD_U_RELU, t->A, t->A);
+    kd_gemm(t->s, t->A, n->w2, 0, 0, 1.0, 0.0, n->b2);
+    kd_unary(KD_U_SIGMOID, t->s, t->s);
+    // loss gradient wrt the logit: (p - y) * w / sum(w)
+    kd_binary(KD_B_SUB, t->ds, t->s, t->y);
+    kd_binary(KD_B_MUL, t->ds, t->ds, t->w);
+    kd_scale_add(t->ds, t->ds, (1.0 / sw) as float, 0.0);
+    kd_dev_sync(t->dev);
+    kd_mat_get(t->s, t->ph);
+    var loss = 0.0;
+    for r in 0..cnt {
+        let p = kd_fclamp(t->ph[r] as float, 1.0e-6, 1.0 - 1.0e-6); let y = t->yh[r] as float;
+        loss += t->wh[r] as float * -(y * log(p) + (1.0 - y) * log(1.0 - p));
+    }
+    loss = loss / sw;
+    // backward
+    kd_gemm(t->g[4] as *KdMat, t->A, t->ds, 1, 0, 1.0, 0.0, null);                    // gw2 = H^T ds
+    var sdsum = kd_sum(t->ds) as f32; kd_mat_set(t->g[5] as *KdMat, &sdsum);          // gb2
+    kd_gemm(t->dH, t->ds, n->w2, 0, 1, 1.0, 0.0, null);                     // dH = ds w2^T
+    kd_unary(KD_U_SIGN, t->mask, t->A);                                     // relu'
+    kd_binary(KD_B_MUL, t->dH, t->dH, t->mask);                             // dA
+    kd_colsum(t->g[3] as *KdMat, t->dH);                                              // gb1
+    kd_gemm(t->g[1] as *KdMat, t->Z, t->dH, 1, 0, 1.0, 0.0, null);                    // gW1 = Z^T dA
+    kd_gemm(t->g[2] as *KdMat, t->F, t->dH, 1, 0, 1.0, 0.0, null);                    // gU1 = F^T dA
+    kd_gemm(t->dZ, t->dH, n->W1, 0, 1, 1.0, 0.0, null);                     // dZ = dA W1^T
+    kd_gemm(t->g[0] as *KdMat, t->X, t->dZ, 1, 0, 1.0, 0.0, null);                    // gE = X^T dZ
+    for i in 0..6 { kd_adam(t, i); }
+    return loss;
+}
+
+// ------------------------------------------------------------------ data collection
+struct KdPair { doc: *u8, ref: *u8 }
+
+fn kd_ends_summary(stem: *u8) -> bool { return kd_ends(stem, ".summary") || kd_ends(stem, ".ref") || kd_ends(stem, ".reference"); }
+
+/// Collect (document, reference) pairs from a directory ("name.md" + "name.summary.txt" / ".summary.md" / ".ref.txt")
+/// or from a manifest (tab- or comma-separated lines "doc<TAB>summary", paths relative to the manifest).
+fn kd_collect_pairs(path: *u8, out: *Vec<KdPair>, pseudo: bool) -> int {
+    var names: Vec<*u8>;
+    if kd_list_dir(path, &names) >= 0 {
+        for i in 0..names.n {
+            let nm = names.p[i];
+            let f = kd_format_of(nm);
+            if f < 0 { continue; }
+            let st = kd_stem(nm);
+            if kd_ends_summary(st) { free(st); continue; }
+            var p: KdPair; p.doc = kd_join(path, nm); p.ref = null;
+            if !pseudo {
+                let sf = ".summary.txt|.summary.md|.ref.txt|.ref.md|.reference.txt";
+                var q = 0;
+                while sf[q] != 0 && p.ref == null {
+                    let a0 = q; while sf[q] != 0 && sf[q] != '|' { q++; }
+                    let cand = kd_join(path, kd_cat(st, kd_sub(sf, a0, q)));
+                    if kd_file_exists(cand) { p.ref = cand; } else { free(cand); }
+                    if sf[q] == '|' { q++; }
+                }
+                if p.ref == null { free(p.doc); free(st); continue; }
+            }
+            out->push(p); free(st);
+        }
+        kd_free_strings(&names);
+        return out->n;
+    }
+    // not a directory: a manifest file
+    var n = 0;
+    let txt = kd_read_file(path, &n);
+    if txt == null { return -1; }
+    let dir = strrchr(path, '/') >= 0 ? kd_sub(path, 0, strrchr(path, '/')) : strdup(".");
+    var a = 0;
+    for i in 0..n + 1 {
+        if i == n || txt[i] == 10 {
+            let line = kd_trim(kd_sub(txt, a, i)); a = i + 1;
+            if strlen(line) == 0 || line[0] == '#' { continue; }
+            var sep = strstr(line, "\t"); if sep < 0 { sep = strstr(line, ","); }
+            var p: KdPair;
+            if sep < 0 { if !pseudo { continue; } p.doc = kd_join(dir, line); p.ref = null; }
+            else { p.doc = kd_join(dir, kd_trim(kd_sub(line, 0, sep))); p.ref = kd_join(dir, kd_trim(line + sep + 1)); }
+            out->push(p);
+        }
+    }
+    free(txt);
+    return out->n;
+}
+
+// ------------------------------------------------------------------ evaluation
+struct KdEval { r1: float, r2: float, rl: float, docs: int }
+
+/// Average ROUGE of the summarizer's output (as long as each reference) over a document set.
+fn kd_eval(s: *KdSummarizer, docs: *Vec<*KdDoc>, refs: *Vec<*u8>, cfg: *KdCfg) -> KdEval {
+    var e: KdEval;
+    var c = *cfg; c.format = KD_OUT_TEXT; c.style = KD_STYLE_PARAGRAPH; c.show_title = false; c.keywords = 0; c.query = null;
+    for i in 0..docs->n {
+        c.nwords = kd_count_words(refs->p[i]); c.nsent = 0;
+        let r = kd_summarize(s, docs->p[i], &c);
+        let j = kd_rouge(r->text, refs->p[i]);
+        e.r1 += j.r1; e.r2 += j.r2; e.rl += j.rl; e.docs++;
+        kd_summary_free(r);
+    }
+    if e.docs > 0 { e.r1 /= e.docs as float; e.r2 /= e.docs as float; e.rl /= e.docs as float; }
+    return e;
+}
+
+fn kd_snapshot(m: *KdModel) -> *f32 {
+    let n = kd_model_nparams(m); let p = alloc(n * 4) as *f32; var o = 0;
+    memcpy((p + o) as *u8, m->E as *u8, m->V * m->D * 4); o += m->V * m->D;
+    memcpy((p + o) as *u8, m->W1 as *u8, m->D * m->H * 4); o += m->D * m->H;
+    memcpy((p + o) as *u8, m->U1 as *u8, m->K * m->H * 4); o += m->K * m->H;
+    memcpy((p + o) as *u8, m->b1 as *u8, m->H * 4); o += m->H;
+    memcpy((p + o) as *u8, m->w2 as *u8, m->H * 4); o += m->H;
+    memcpy((p + o) as *u8, m->b2 as *u8, 4);
+    return p;
+}
+fn kd_restore(m: *KdModel, p: *f32) {
+    var o = 0;
+    memcpy(m->E as *u8, (p + o) as *u8, m->V * m->D * 4); o += m->V * m->D;
+    memcpy(m->W1 as *u8, (p + o) as *u8, m->D * m->H * 4); o += m->D * m->H;
+    memcpy(m->U1 as *u8, (p + o) as *u8, m->K * m->H * 4); o += m->K * m->H;
+    memcpy(m->b1 as *u8, (p + o) as *u8, m->H * 4); o += m->H;
+    memcpy(m->w2 as *u8, (p + o) as *u8, m->H * 4); o += m->H;
+    memcpy(m->b2 as *u8, (p + o) as *u8, 4);
+}
+
+fn kd_shuffle(v: *int, n: int, r: *KdRng) {
+    var i = n - 1;
+    while i > 0 { let j = r->below(i + 1); let t = v[i]; v[i] = v[j]; v[j] = t; i--; }
+}
+
+// ------------------------------------------------------------------ the training loop
+struct KdTrainResult { epochs: int, best_epoch: int, train_loss: float, val_r1: float, base_r1: float, final_r1: float, on_train: bool, docs: int, sents: int, secs: float }
+
+/// Train on `pairs` (references may be null in pseudo mode).  On success the summarizer holds the new trained model
+/// (kd_model_save to keep it).  Returns false and sets kd_error() when there is nothing to learn from.
+fn kd_train(s: *KdSummarizer, pairs: *Vec<KdPair>, tc: *KdTrainCfg, out: *KdTrainResult) -> bool {
+    let t0 = kd_now();
+    // model: continue an existing trained one unless asked otherwise
+    if kd_is_trained(s) && !tc->fresh { }
+    else {
+        let nm = kd_model_new(tc->V, tc->D, tc->H, tc->seed);
+        kd_model_set_name(nm, "kdai-net");
+        kd_set_model(s, nm);
+    }
+    let m = s->model; let V = m->V;
+    var cfg = s->cfg;
+    // load documents; split train / validation by document
+    var docs: Vec<*KdDoc>; var refs: Vec<*u8>;
+    for i in 0..pairs->n {
+        let d = kd_doc_load(pairs->p[i].doc);
+        if d == null { if tc->verbose { println("skip:", kd_error()); } continue; }
+        var r: *u8 = null;
+        if !tc->pseudo {
+            var rn = 0; r = kd_read_file(pairs->p[i].ref, &rn);
+            if r == null { kd_doc_free(d); continue; }
+        }
+        if kd_doc_usable(d, cfg.min_words) < 2 { kd_doc_free(d); if r != null { free(r); } continue; }
+        docs.push(d); refs.push(r);
+    }
+    if docs.n == 0 { kd_set_error("no usable training documents"); return false; }
+    var order = alloc(docs.n * 8) as *int;
+    for i in 0..docs.n { order[i] = i; }
+    var rng: KdRng; rng.seed(tc->seed);
+    kd_shuffle(order, docs.n, &rng);
+    var nval = (docs.n as float * tc->val_frac) as int;
+    if docs.n < 12 || tc->pseudo { nval = 0; }         // too few documents for a meaningful validation split
+    var vdocs: Vec<*KdDoc>; var vrefs: Vec<*u8>; var is_val = alloc(docs.n) as *u8;
+    for i in 0..nval { let k = order[i]; is_val[k] = 1; vdocs.push(docs.p[k]); vrefs.push(refs.p[k]); }
+
+    // rows for the training split
+    var ds: KdData; kd_data_init(&ds, V);
+    for k in 0..docs.n {
+        if is_val[k] != 0 { continue; }
+        let an = kd_score_ids_plain(s, docs.p[k], &cfg);
+        if an->S == 0 { kd_an_free(an); continue; }
+        let y = alloc(an->S * 8) as *float; let w = alloc(an->S * 8) as *float;
+        if tc->pseudo { for i in 0..an->S { y[i] = an->heur[i] as float; w[i] = 1.0; } }
+        else { kd_labels(an, refs.p[k], y); for i in 0..an->S { w[i] = 1.0; } }
+        kd_data_add(&ds, an, y, w);
+        free(y as *u8); free(w as *u8); kd_an_free(an);
+    }
+    if ds.n < 4 { kd_set_error("too few sentences to train on"); return false; }
+    if tc->verbose { println("training rows:", ds.n, " documents:", docs.n - nval, " validation documents:", nval, " device:", kd_dev_name(s->dev)); }
+
+    let was_trained = m->trained;
+    m->trained = 0;
+    var base = KdEval { r1: 0.0, r2: 0.0, rl: 0.0, docs: 0 };
+    // the evaluation set: the validation split, or (when there is none) the training documents themselves
+    var edocs: Vec<*KdDoc>; var erefs: Vec<*u8>;
+    if nval > 0 { for i in 0..nval { edocs.push(vdocs.p[i]); erefs.push(vrefs.p[i]); } }
+    else if !tc->pseudo { for k in 0..docs.n { edocs.push(docs.p[k]); erefs.push(refs.p[k]); } }
+    if edocs.n > 0 {
+        base = kd_eval(s, &edocs, &erefs, &cfg);
+        if tc->verbose { println("baseline (heuristics only) ROUGE-1 F1 on", nval > 0 ? "validation" : "training", "documents:", kd_fx(base.r1, 4)); }
+    }
+
+    let net = kd_net_new(s->dev, m);
+    let B = kd_imin(tc->batch, ds.n);
+    let tr = kd_trainer_new(net, B, tc->lr, tc->wd);
+    let rows = alloc(ds.n * 8) as *int;
+    for i in 0..ds.n { rows[i] = i; }
+    var best_val = -1.0; var best_ep = 0; var snap: *f32 = null; var bad = 0; var last_loss = 0.0; var ep = 0;
+    while ep < tc->epochs {
+        kd_shuffle(rows, ds.n, &rng);
+        var tot = 0.0; var steps = 0;
+        var at = 0;
+        while at < ds.n {
+            let cnt = kd_imin(B, ds.n - at);
+            tot += kd_train_step(tr, &ds, rows + at, cnt); steps++;
+            at += cnt;
+        }
+        last_loss = tot / steps as float;
+        ep++;
+        // validation (or the training loss when there is no validation split)
+        var score = -last_loss;
+        var vr1 = 0.0;
+        kd_net_sync_host(net);
+        m->trained = 1;
+        if nval > 0 {
+            kd_net_free(s->net); s->net = null;
+            let e = kd_eval(s, &vdocs, &vrefs, &cfg);
+            kd_net_free(s->net); s->net = null;
+            vr1 = e.r1; score = e.r1;
+        }
+        if tc->verbose {
+            let ln = sb_new();
+            sb_s(ln, "epoch "); sb_i(ln, ep); sb_c(ln, '/'); sb_i(ln, tc->epochs); sb_s(ln, "  loss "); sb_f(ln, last_loss, 4);
+            if nval > 0 { sb_s(ln, "  val ROUGE-1 "); sb_f(ln, vr1, 4); }
+            println(sb_take(ln));
+        }
+        if score > best_val + 1.0e-5 {
+            best_val = score; best_ep = ep; bad = 0;
+            if snap != null { free(snap as *u8); }
+            snap = kd_snapshot(m);
+            m->val_r1 = vr1;
+        } else { bad++; if bad >= tc->patience { if tc->verbose { println("early stop: no improvement for", tc->patience, "epochs"); } break; } }
+    }
+    if snap != null { kd_restore(m, snap); free(snap as *u8); }
+    m->trained = 1; m->epochs = ep; m->docs = docs.n; m->sents = ds.n; m->created = kd_epoch();
+    if nval == 0 { m->val_r1 = 0.0; }
+    var fin = KdEval { r1: 0.0, r2: 0.0, rl: 0.0, docs: 0 };
+    if edocs.n > 0 {
+        kd_net_free(s->net); s->net = null;
+        fin = kd_eval(s, &edocs, &erefs, &cfg);
+        kd_net_free(s->net); s->net = null;
+    }
+    out->final_r1 = fin.r1; out->on_train = nval == 0;
+    out->epochs = ep; out->best_epoch = best_ep; out->train_loss = last_loss; out->val_r1 = m->val_r1; out->base_r1 = base.r1;
+    out->docs = docs.n; out->sents = ds.n; out->secs = kd_now() - t0;
+    kd_net_free(net);
+    // the summarizer's own net must be rebuilt from the restored weights
+    kd_net_free(s->net); s->net = null;
+    kd_trainer_free(tr); kd_data_free(&ds); free(rows as *u8); free(order as *u8); free(is_val);
+    for i in 0..docs.n { kd_doc_free(docs.p[i]); if refs.p[i] != null { free(refs.p[i]); } }
+    docs.release(); refs.release(); vdocs.release(); vrefs.release(); edocs.release(); erefs.release();
+    return true;
+}
+
+/// analysis of all usable sentences of a document, without neural scoring (training features do not depend on the model)
+fn kd_score_ids_plain(s: *KdSummarizer, doc: *KdDoc, cfg: *KdCfg) -> *KdAn {
+    var ids: Vec<int>; kd_usable_ids(doc, 0, doc->sents.n, cfg, &ids);
+    // very long documents are cut to the first chunk * 2 usable sentences for training
+    let n = kd_imin(ids.n, cfg->chunk);
+    let an = kd_analyze_ids(s->dev, doc, ids.p, n, s->model->V, cfg);
+    ids.release();
+    return an;
+}
+
+// ------------------------------------------------------------------ learning from feedback
+/// Fine-tune on explicit judgements: `liked` sentences get target 1, `disliked` get 0, the rest of the document is ignored.
+/// `ids` are document sentence indices, `labels` 1.0 / 0.0.  A few Adam steps at a small learning rate; the summarizer
+/// keeps the updated model.  Returns the final loss, or -1 on error.
+fn kd_learn_feedback(s: *KdSummarizer, doc: *KdDoc, ids: *int, labels: *float, n: int, steps: int, lr: float) -> float {
+    if n == 0 { return -1.0; }
+    var cfg = s->cfg;
+    let an = kd_score_ids_plain(s, doc, &cfg);
+    if an->S == 0 { kd_an_free(an); return -1.0; }
+    let y = alloc(an->S * 8) as *float; let w = alloc(an->S * 8) as *float;
+    var hit = 0;
+    for i in 0..an->S {
+        for k in 0..n { if ids[k] == an->idx[i] { y[i] = labels[k]; w[i] = 1.0; hit++; } }
+    }
+    if hit == 0 { free(y as *u8); free(w as *u8); kd_an_free(an); return -1.0; }
+    var d: KdData; kd_data_init(&d, s->model->V);
+    kd_data_add(&d, an, y, w);
+    free(y as *u8); free(w as *u8); kd_an_free(an);
+    if s->model->trained == 0 { s->model->trained = 1; }
+    let net = kd_net_new(s->dev, s->model);
+    let tr = kd_trainer_new(net, d.n, lr, 1.0e-4);
+    let rows = alloc(d.n * 8) as *int; for i in 0..d.n { rows[i] = i; }
+    var loss = 0.0;
+    for st in 0..steps { loss = kd_train_step(tr, &d, rows, d.n); }
+    kd_net_sync_host(net);
+    kd_net_free(net); kd_net_free(s->net); s->net = null;
+    kd_trainer_free(tr); kd_data_free(&d); free(rows as *u8);
+    return loss;
+}

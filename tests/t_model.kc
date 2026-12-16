@@ -1,0 +1,26 @@
+import "../src/kdai_model.kc";
+fn main() -> int {
+    let m = kd_model_new(512, 16, 24, 3);
+    m->trained = 1; m->epochs = 2; m->docs = 3; m->sents = 40; m->val_r1 = 0.4321;
+    kd_model_set_name(m, "unit");
+    assert(kd_model_save(m, "/tmp/kd_unit.kdm"));
+    let l = kd_model_load("/tmp/kd_unit.kdm");
+    assert(l != null);
+    println(kd_model_describe(l));
+    assert(kd_model_hash(l) == kd_model_hash(m));
+    let bad = kd_model_load("/tmp/kd_t.txt"); assert(bad == null); println(kd_error());
+    // forward parity
+    let doc = kd_doc_from_text("s.txt", "Solar panels convert light into power. Solar power costs have fallen sharply this decade. A cat sat on a mat in the sun.", KD_FMT_TXT);
+    var cfg = kd_cfg_default();
+    var res: Vec<float>;
+    for pass in 0..2 {
+        let dev = kd_dev_open(pass == 0 ? KD_DEV_HOST : KD_DEV_GPU);
+        let an = kd_analyze(dev, doc, 0, doc->sents.n, 512, &cfg);
+        let net = kd_net_new(dev, l);
+        kd_net_score(net, an, &cfg);
+        for i in 0..an->S { res.push(an->score[i] as float); println(pass, i, kd_fx(an->pm[i], 4), kd_fx(an->score[i], 4)); }
+    }
+    for i in 0..3 { let d = res.p[i] - res.p[i + 3]; assert(d < 1.0e-4 && d > -1.0e-4); }
+    println("model ok");
+    return 0;
+}

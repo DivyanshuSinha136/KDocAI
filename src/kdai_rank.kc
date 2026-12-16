@@ -1,0 +1,62 @@
+//! kdai_rank -- turning scores into a summary: relevance, query focus and MMR (maximal marginal relevance) selection.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_model.kc";
+
+/// Final relevance of every analysed sentence, scaled to [0,1], including the query when cfg->query is set.
+fn kd_relevance(an: *KdAn, cfg: *KdCfg, out: *float) {
+    let S = an->S;
+    var lo = 1.0e30; var hi = -1.0e30;
+    for i in 0..S { let v = an->score[i] as float; if v < lo { lo = v; } if v > hi { hi = v; } }
+    let span = hi - lo;
+    for i in 0..S { out[i] = span > 1.0e-9 ? (an->score[i] as float - lo) / span : 0.5; }
+    if cfg->query != null && strlen(cfg->query) > 0 {
+        var qmax = 1.0e-9;
+        for i in 0..S { if an->qrel[i] as float > qmax { qmax = an->qrel[i] as float; } }
+        let qw = cfg->query_weight;
+        for i in 0..S { out[i] = (1.0 - qw) * out[i] + qw * (an->qrel[i] as float / qmax); }
+    }
+}
+
+/// How many sentences a summary of `usable` candidate sentences should have under cfg.
+fn kd_target_count(cfg: *KdCfg, usable: int) -> int {
+    if usable <= 0 { return 0; }
+    var k = 0;
+    if cfg->nsent > 0 { k = cfg->nsent; }
+    else {
+        k = (cfg->ratio * usable as float + 0.5) as int;
+        k = kd_imax(k, cfg->min_sent);
+        if cfg->max_sent > 0 { k = kd_imin(k, cfg->max_sent); }
+    }
+    return kd_imin(k, usable);
+}
+
+/// Greedy MMR selection.  `allowed` (nullable, S bytes) restricts the candidates.  Stops after `k` sentences, or, when
+/// `word_budget` > 0, once the chosen sentences reach that many words.  Returns analysis indices in document order.
+fn kd_mmr(an: *KdAn, cfg: *KdCfg, rel: *float, allowed: *u8, k: int, word_budget: int, floor: float, out: *Vec<int>) {
+    let S = an->S;
+    if S == 0 { return; }
+    let chosen = alloc(S) as *u8;
+    let maxsim = alloc(S * 8) as *float;
+    var words = 0; var count = 0;
+    let lam = cfg->mmr_lambda;
+    loop {
+        if word_budget > 0 { if words >= word_budget { break; } } else if count >= k { break; }
+        var best = -1; var bv = -1.0e30;
+        for i in 0..S {
+            if chosen[i] != 0 { continue; }
+            if allowed != null && allowed[i] == 0 { continue; }
+            if rel[i] < floor { continue; }
+            if maxsim[i] > 0.82 { continue; }                       // a near duplicate of something already chosen
+            let nw = an->doc->sents.p[an->idx[i]].nwords;
+            if word_budget > 0 && count > 0 && words + nw > word_budget + word_budget / 5 + 4 { continue; }
+            let v = lam * rel[i] - (1.0 - lam) * maxsim[i];
+            if v > bv { bv = v; best = i; }
+        }
+        if best < 0 { break; }
+        chosen[best] = 1; count++;
+        words += an->doc->sents.p[an->idx[best]].nwords;
+        for i in 0..S { let sm = an->sim[best * S + i] as float; if sm > maxsim[i] { maxsim[i] = sm; } }
+    }
+    for i in 0..S { if chosen[i] != 0 { out->push(i); } }       // ascending analysis index == document order
+    free(chosen); free(maxsim as *u8);
+}

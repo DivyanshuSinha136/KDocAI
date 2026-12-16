@@ -1,0 +1,13 @@
+//! KDocAI (KDAI) 1.0.0 -- a trainable, GPU-accelerated document summarizer for KingCobra.
+//!
+//! Author:  Divyanshu Sinha  (github.com/DivyanshuSinha136)
+//! License: MIT
+//! Language: KingCobra 2.10.2      GPU library: KGPU 2.2.0
+//!
+//! Library use:
+//!     import "kdocai.kc";
+//!     let s = kd_new(KD_DEV_AUTO, null);              // or a .kdm model path
+//!     var cfg = kd_cfg_default(); cfg.nsent = 3;
+//!     let r = kd_summarize_file(s, "report.md", &cfg);
+//!     println(r->text);
+import "src/kdai_cli.kc";

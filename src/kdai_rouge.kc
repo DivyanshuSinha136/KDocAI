@@ -1,0 +1,66 @@
+//! kdai_rouge -- ROUGE-1, ROUGE-2 and ROUGE-L (F1, precision, recall) on stemmed tokens, for evaluation and for training labels.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_text.kc";
+
+struct KdRouge { r1: float, r2: float, rl: float, p1: float, rec1: float }
+
+fn kd_ngram_map(toks: *Vec<*u8>, n: int) -> *KdMap {
+    let m = kd_map_new(toks->n + 8);
+    for i in 0..toks->n - n + 1 {
+        if n == 1 { kd_map_add(m, toks->p[i], 1); }
+        else { let k = kd_cat3(toks->p[i], " ", toks->p[i + 1]); kd_map_add(m, k, 1); free(k); }
+    }
+    return m;
+}
+/// overlap of candidate and reference n-gram multisets: (clipped matches, candidate total, reference total)
+fn kd_overlap(c: *Vec<*u8>, r: *Vec<*u8>, n: int, match_out: *int, ctot: *int, rtot: *int) {
+    *match_out = 0; *ctot = kd_imax(c->n - n + 1, 0); *rtot = kd_imax(r->n - n + 1, 0);
+    if *ctot == 0 || *rtot == 0 { return; }
+    let rm = kd_ngram_map(r, n);
+    let cm = kd_ngram_map(c, n);
+    for i in 0..cm->cap {
+        if cm->keys[i] != null {
+            let a = cm->vals[i]; let b = kd_map_get(rm, cm->keys[i]);
+            *match_out += kd_imin(a, b);
+        }
+    }
+    kd_map_free(rm); kd_map_free(cm);
+}
+fn kd_f1(m: int, c: int, r: int) -> float {
+    if m == 0 || c == 0 || r == 0 { return 0.0; }
+    let p = m as float / c as float; let rc = m as float / r as float;
+    return 2.0 * p * rc / (p + rc);
+}
+/// length of the longest common subsequence of two token lists (lists are capped at 1500 tokens)
+fn kd_lcs(a: *Vec<*u8>, b: *Vec<*u8>) -> int {
+    let n = kd_imin(a->n, 1500); let m = kd_imin(b->n, 1500);
+    if n == 0 || m == 0 { return 0; }
+    let prev = alloc((m + 1) * 8) as *int; let cur = alloc((m + 1) * 8) as *int;
+    for i in 1..n + 1 {
+        for j in 1..m + 1 {
+            if strcmp(a->p[i - 1], b->p[j - 1]) == 0 { cur[j] = prev[j - 1] + 1; }
+            else { cur[j] = cur[j - 1] > prev[j] ? cur[j - 1] : prev[j]; }
+        }
+        for j in 0..m + 1 { prev[j] = cur[j]; cur[j] = 0; }
+    }
+    let r = prev[m];
+    free(prev as *u8); free(cur as *u8);
+    return r;
+}
+
+fn kd_rouge(cand: *u8, ref: *u8) -> KdRouge {
+    var out: KdRouge;
+    var c: Vec<*u8>; var r: Vec<*u8>;
+    kd_tokenize(cand, &c, false, true); kd_tokenize(ref, &r, false, true);
+    var m = 0; var ct = 0; var rt = 0;
+    kd_overlap(&c, &r, 1, &m, &ct, &rt);
+    out.r1 = kd_f1(m, ct, rt);
+    out.p1 = ct > 0 ? m as float / ct as float : 0.0;
+    out.rec1 = rt > 0 ? m as float / rt as float : 0.0;
+    kd_overlap(&c, &r, 2, &m, &ct, &rt);
+    out.r2 = kd_f1(m, ct, rt);
+    let l = kd_lcs(&c, &r);
+    out.rl = kd_f1(l, kd_imin(c.n, 1500), kd_imin(r.n, 1500));
+    kd_free_strings(&c); kd_free_strings(&r);
+    return out;
+}

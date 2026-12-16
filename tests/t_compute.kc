@@ -1,0 +1,31 @@
+import "../src/kdai_compute.kc";
+fn close(a: float, b: float) -> bool { let d = a - b; return (d < 0.0 ? -d : d) < 1.0e-3 * (1.0 + (a < 0.0 ? -a : a)); }
+fn run(dev: *KdDev, out: *f32) {
+    var r: KdRng; r.seed(5);
+    let A = kd_mat_new(dev, 5, 7); let B = kd_mat_new(dev, 7, 4); let C = kd_mat_new(dev, 5, 4);
+    let ah = alloc(35 * 4) as *f32; let bh = alloc(28 * 4) as *f32;
+    for i in 0..35 { ah[i] = r.normal() as f32; } for i in 0..28 { bh[i] = r.normal() as f32; }
+    kd_mat_set(A, ah); kd_mat_set(B, bh);
+    let bias = kd_mat_new(dev, 1, 4); kd_mat_fill(bias, 0.5);
+    kd_gemm(C, A, B, 0, 0, 1.0, 0.0, bias);
+    let C2 = kd_mat_new(dev, 7, 4);               // A^T (7x5) * C (5x4)
+    kd_gemm(C2, A, C, 1, 0, 1.0, 0.0, null);
+    let C3 = kd_mat_new(dev, 5, 7);               // C * B^T
+    kd_gemm(C3, C, B, 0, 1, 0.5, 0.0, null);
+    kd_unary(KD_U_SIGMOID, C3, C3);
+    let sm = kd_mat_new(dev, 5, 7); kd_softmax_rows(sm, C3, 2.0);
+    let cs = kd_mat_new(dev, 1, 7); kd_colsum(cs, sm);
+    kd_dev_sync(dev);
+    kd_mat_get(C2, out); kd_mat_get(cs, out + 28);
+    out[35] = kd_sum(sm) as f32; out[36] = kd_dot(A, A) as f32;
+}
+fn main() -> int {
+    let h = kd_dev_open(KD_DEV_HOST); let g = kd_dev_open(KD_DEV_GPU);
+    println(kd_dev_name(h), "|", kd_dev_name(g), g->gpu);
+    let o1 = alloc(40 * 4) as *f32; let o2 = alloc(40 * 4) as *f32;
+    run(h, o1); run(g, o2);
+    var bad = 0;
+    for i in 0..37 { if !close(o1[i], o2[i]) { println("diff", i, o1[i], o2[i]); bad++; } }
+    println("compute parity", bad == 0 ? "ok" : "FAIL", o1[35], o1[36]);
+    return bad;
+}

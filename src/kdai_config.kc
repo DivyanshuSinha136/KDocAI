@@ -1,0 +1,70 @@
+//! kdai_config -- the options that steer a summary, with their defaults.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_util.kc";
+
+const KD_STYLE_PARAGRAPH = 0;   // sentences joined into running text
+const KD_STYLE_BULLETS = 1;     // one "- " bullet per sentence
+const KD_STYLE_NUMBERED = 2;    // "1. " per sentence
+const KD_STYLE_TLDR = 3;        // a single best sentence, then the rest as bullets
+
+const KD_OUT_TEXT = 0;
+const KD_OUT_MD = 1;
+const KD_OUT_JSON = 2;
+
+struct KdCfg {
+    // length: the first non-zero of nwords, nsent, else ratio
+    ratio: float,          // fraction of the usable sentences to keep
+    nsent: int,            // exact number of sentences
+    nwords: int,           // word budget
+    min_sent: int,         // lower bound when using ratio
+    max_sent: int,         // upper bound when using ratio
+    // scoring
+    model_weight: float,   // blend of neural score and heuristic score (when a trained model is loaded)
+    mmr_lambda: float,     // relevance vs. redundancy in selection (1 = ignore redundancy)
+    embed_weight: float,   // share of the learned embedding in the sentence similarity
+    tau: float,            // sharpness of the TextRank transition matrix
+    damping: float,
+    iters: int,
+    min_rel: float,        // per-section mode: skip sentences scoring below this (0..1)
+    min_words: int,        // sentences shorter than this are never selected
+    max_words: int,        // sentences longer than this are never selected
+    chunk: int,            // sentences scored per GPU pass; longer documents use map-reduce
+    // modes
+    by_section: bool,      // allocate the budget over the document's sections
+    query: *u8,            // focus the summary on this question / topic (null = none)
+    query_weight: float,
+    compress: bool,        // strip filler phrases and parentheticals from chosen sentences
+    // output
+    style: int,
+    format: int,
+    keywords: int,         // how many keywords to report (0 = none)
+    show_title: bool,
+    device: int            // KD_DEV_*
+}
+
+fn kd_cfg_default() -> KdCfg {
+    var c: KdCfg;
+    c.ratio = 0.2; c.nsent = 0; c.nwords = 0; c.min_sent = 1; c.max_sent = 12;
+    c.model_weight = 0.65; c.mmr_lambda = 0.72; c.embed_weight = 0.3; c.tau = 0.15; c.damping = 0.85; c.iters = 30;
+    c.min_rel = 0.12; c.min_words = 4; c.max_words = 90; c.chunk = 700;
+    c.by_section = false; c.query = null; c.query_weight = 0.6; c.compress = false;
+    c.style = KD_STYLE_PARAGRAPH; c.format = KD_OUT_TEXT; c.keywords = 0; c.show_title = true; c.device = 0;
+    return c;
+}
+
+fn kd_style_name(s: int) -> *u8 {
+    return match (s) { 1 => "bullets", 2 => "numbered", 3 => "tldr", _ => "paragraph" };
+}
+fn kd_style_parse(s: *u8) -> int {
+    if kd_eq(s, "paragraph") || kd_eq(s, "para") || kd_eq(s, "text") { return 0; }
+    if kd_eq(s, "bullets") || kd_eq(s, "bullet") { return 1; }
+    if kd_eq(s, "numbered") || kd_eq(s, "list") { return 2; }
+    if kd_eq(s, "tldr") { return 3; }
+    return -1;
+}
+fn kd_format_parse(s: *u8) -> int {
+    if kd_eq(s, "text") || kd_eq(s, "txt") { return 0; }
+    if kd_eq(s, "md") || kd_eq(s, "markdown") { return 1; }
+    if kd_eq(s, "json") { return 2; }
+    return -1;
+}

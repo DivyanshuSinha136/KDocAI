@@ -1,0 +1,400 @@
+//! kdai_doc -- documents: TXT and Markdown loading, structure (sections, paragraphs, lists) and sentence units.
+//! Author: Divyanshu Sinha (MIT License)
+import "kdai_text.kc";
+
+const KD_FMT_TXT = 0;
+const KD_FMT_MD = 1;
+
+const KD_K_PARA = 0;     // ordinary prose
+const KD_K_LIST = 1;     // a list item
+const KD_K_QUOTE = 2;    // a block quote
+
+/// One sentence-sized unit of a document.
+struct KdSent {
+    text: *u8,
+    nwords: int,
+    section: int,     // index into KdDoc.sections
+    block: int,       // paragraph / list item number, in document order
+    pos_in_block: int,
+    kind: int,        // KD_K_*
+    emph: int         // 1 when the source marked it (bold text in Markdown)
+}
+
+struct KdSection { title: *u8, level: int, first: int, count: int }
+
+struct KdDoc {
+    name: *u8,
+    path: *u8,
+    fmt: int,
+    title: *u8,
+    sents: Vec<KdSent>,
+    sections: Vec<KdSection>,
+    nblocks: int,
+    nwords: int,
+    nchars: int,
+    ncode: int          // fenced code blocks that were skipped
+}
+
+fn kd_doc_free(d: *KdDoc) {
+    if d == null { return; }
+    for i in 0..d->sents.n { free(d->sents.p[i].text); }
+    for i in 0..d->sections.n { if d->sections.p[i].title != null { free(d->sections.p[i].title); } }
+    d->sents.release(); d->sections.release();
+    if d->name != null { free(d->name); }
+    if d->path != null { free(d->path); }
+    if d->title != null { free(d->title); }
+    free(d as *u8);
+}
+
+// ------------------------------------------------------------------ inline Markdown cleaning
+fn kd_has_alpha(s: *u8) -> bool { var i = 0; while s[i] != 0 { let c = s[i] as int; if kd_is_alpha(c) || c >= 128 { return true; } i++; } return false; }
+
+/// index of `c` in s starting at i, or -1
+fn kd_find_from(s: *u8, i: int, c: int) -> int {
+    var j = i;
+    while s[j] != 0 { if s[j] == c { return j; } j++; }
+    return -1;
+}
+
+/// Remove Markdown / HTML inline syntax.  Sets *emph to 1 when bold text was seen.  New string.
+fn kd_md_inline(t: *u8, emph: *int) -> *u8 {
+    let n = strlen(t); let s = sb_new(); var i = 0;
+    while i < n {
+        let c = t[i] as int;
+        if c == 92 && i + 1 < n && !kd_is_alnum_c(t[i + 1] as int) { sb_c(s, t[i + 1] as int); i += 2; continue; }
+        if c == '!' && t[i + 1] == '[' {                                  // image: dropped
+            let e = kd_find_from(t, i + 2, ']');
+            if e >= 0 && t[e + 1] == '(' { let p = kd_find_from(t, e + 2, ')'); if p >= 0 { i = p + 1; continue; } }
+        }
+        if c == '[' {
+            if t[i + 1] == '^' { let e = kd_find_from(t, i, ']'); if e >= 0 { i = e + 1; continue; } }   // footnote mark
+            let e = kd_find_from(t, i + 1, ']');
+            if e >= 0 && (t[e + 1] == '(' || t[e + 1] == '[') {
+                let close = t[e + 1] == '(' ? ')' : ']';
+                let p = kd_find_from(t, e + 2, close);
+                if p >= 0 {
+                    let inner = kd_sub(t, i + 1, e);
+                    let cl = kd_md_inline(inner, emph); sb_s(s, cl); free(cl); free(inner);
+                    i = p + 1; continue;
+                }
+            }
+        }
+        if c == '<' {
+            let e = kd_find_from(t, i, '>');
+            if e > i && e - i < 300 {
+                let d = t[i + 1] as int;
+                if kd_is_alpha(d) || d == '/' || d == '!' { i = e + 1; continue; }     // tag, autolink, comment
+            }
+        }
+        if c == '`' {
+            var k = i; while t[k] == '`' { k++; }
+            let ticks = k - i;
+            var e = k; var found = -1;
+            while t[e] != 0 { if t[e] == '`' { var m = e; while t[m] == '`' { m++; } if m - e == ticks { found = e; break; } e = m; } else { e++; } }
+            if found >= 0 { let inner = kd_sub(t, k, found); let tr = kd_trim(inner); sb_s(s, tr); free(tr); free(inner); i = found + ticks; continue; }
+        }
+        if (c == '*' || c == '_') && t[i + 1] == c {                      // ** or __
+            // only a marker when it hugs text
+            let prev = i > 0 ? t[i - 1] as int : 32; let nxt = t[i + 2] as int;
+            if !kd_is_space(nxt) && nxt != 0 && (c == '*' || !kd_is_alnum_c(prev)) { if c == '*' || !kd_is_alnum_c(prev) { *emph = 1; } i += 2; continue; }
+            if kd_is_space(prev) || i == 0 || !kd_is_space(nxt) { i += 2; continue; }
+        }
+        if c == '~' && t[i + 1] == '~' { i += 2; continue; }
+        if c == '*' { let nxt = t[i + 1] as int; let prev = i > 0 ? t[i - 1] as int : 32; if !kd_is_space(nxt) || !kd_is_space(prev) { i++; continue; } }
+        if c == '_' { let prev = i > 0 ? t[i - 1] as int : 32; let nxt = t[i + 1] as int; if !kd_is_alnum_c(prev) || !kd_is_alnum_c(nxt) { if !(kd_is_alnum_c(prev) && kd_is_alnum_c(nxt)) { i++; continue; } } }
+        // bare URLs carry no summary content
+        if (c == 'h' || c == 'H') && (strncmp(t + i, "http://", 7) == 0 || strncmp(t + i, "https://", 8) == 0 || strncmp(t + i, "HTTP", 4) == 0) && (i == 0 || !kd_is_alnum_c(t[i - 1] as int)) {
+            while t[i] != 0 && !kd_is_space(t[i] as int) { i++; }
+            continue;
+        }
+        sb_c(s, c); i++;
+    }
+    return sb_take(s);
+}
+fn kd_is_alnum_c(c: int) -> bool { return kd_is_alpha(c) || kd_is_digit(c) || c >= 128; }
+
+// ------------------------------------------------------------------ line classification
+fn kd_indent(l: *u8) -> int { var n = 0; while l[n] == ' ' || l[n] == 9 { n += l[n] == 9 ? 4 : 1; if n > 1000 { break; } } return n; }
+fn kd_lstrip_idx(l: *u8) -> int { var i = 0; while l[i] == ' ' || l[i] == 9 { i++; } return i; }
+
+/// length of a list marker at line start ("- ", "* ", "+ ", "1. ", "1) ") after `i`, or 0
+fn kd_list_marker(l: *u8, i: int) -> int {
+    let c = l[i] as int;
+    if (c == '-' || c == '*' || c == '+') && l[i + 1] == ' ' { return 2; }
+    if kd_is_digit(c) {
+        var j = i; while kd_is_digit(l[j] as int) && j - i < 9 { j++; }
+        if (l[j] == '.' || l[j] == ')') && l[j + 1] == ' ' { return j + 2 - i; }
+    }
+    return 0;
+}
+/// is the line made only of `ch` (and spaces), at least `min` times?
+fn kd_only_char(l: *u8, ch: int, min: int) -> bool {
+    var cnt = 0; var i = 0;
+    while l[i] != 0 { if l[i] == ch { cnt++; } else if l[i] != ' ' { return false; } i++; }
+    return cnt >= min;
+}
+fn kd_is_hrule(l: *u8) -> bool { return kd_only_char(l, '-', 3) || kd_only_char(l, '*', 3) || kd_only_char(l, '_', 3); }
+fn kd_count_char(l: *u8, c: int) -> int { var n = 0; var i = 0; while l[i] != 0 { if l[i] == c { n++; } i++; } return n; }
+
+// ------------------------------------------------------------------ builder state
+struct KdParse {
+    doc: *KdDoc,
+    para: *Sb,
+    pkind: int,
+    pemph: int,
+    cur_section: int,
+    md: bool
+}
+
+fn kd_open_section(p: *KdParse, title: *u8, level: int) {
+    var s: KdSection;
+    s.title = strdup(title); s.level = level; s.first = p->doc->sents.n; s.count = 0;
+    p->doc->sections.push(s);
+    p->cur_section = p->doc->sections.n - 1;
+}
+
+fn kd_close_counts(d: *KdDoc) {
+    for i in 0..d->sections.n { d->sections.p[i].count = 0; d->sections.p[i].first = -1; }
+    for i in 0..d->sents.n {
+        let s = d->sents.p[i].section;
+        if d->sections.p[s].first < 0 { d->sections.p[s].first = i; }
+        d->sections.p[s].count++;
+    }
+}
+
+/// turn the pending paragraph into sentences
+fn kd_flush(p: *KdParse) {
+    if p->para->len == 0 { return; }
+    let raw = kd_trim(p->para->p);
+    p->para->len = 0; p->para->p[0] = 0;
+    var emph = p->pemph; p->pemph = 0;
+    let txt = p->md ? kd_md_inline(raw, &emph) : strdup(raw);
+    free(raw);
+    var parts: Vec<*u8>;
+    kd_split_sentences(txt, &parts);
+    free(txt);
+    let block = p->doc->nblocks;
+    var made = 0;
+    for i in 0..parts.n {
+        let t = parts.p[i];
+        if !kd_has_alpha(t) { free(t); continue; }
+        var s: KdSent;
+        s.text = t; s.nwords = kd_count_words(t); s.section = p->cur_section; s.block = block;
+        s.pos_in_block = made; s.kind = p->pkind; s.emph = emph;
+        p->doc->sents.push(s);
+        p->doc->nwords += s.nwords; p->doc->nchars += strlen(t);
+        made++;
+    }
+    parts.release();
+    if made > 0 { p->doc->nblocks++; }
+}
+
+fn kd_add_text(p: *KdParse, line: *u8, kind: int) {
+    if p->para->len > 0 && p->pkind != kind { kd_flush(p); }
+    p->pkind = kind;
+    if p->para->len > 0 { sb_c(p->para, ' '); }
+    sb_s(p->para, line);
+}
+
+fn kd_add_heading(p: *KdParse, text: *u8, level: int) {
+    var e = 0;
+    let t = p->md ? kd_md_inline(text, &e) : strdup(text);
+    let tr = kd_trim(t); free(t);
+    if strlen(tr) > 0 { kd_open_section(p, tr, level); }
+    free(tr);
+}
+
+// plain-text heading heuristic: a short line without sentence punctuation, set apart by blank lines
+fn kd_txt_heading(l: *u8, prev_blank: bool, next_blank: bool) -> bool {
+    if !prev_blank || !next_blank { return false; }
+    let n = strlen(l);
+    if n == 0 || n > 80 { return false; }
+    let w = kd_count_words(l);
+    if w > 9 { return false; }
+    let last = l[n - 1] as int;
+    if last == '.' || last == ',' || last == ';' || last == '!' || last == '?' { return false; }
+    if !kd_has_alpha(l) { return false; }
+    var upper = 0; var lower = 0; var i = 0;
+    while l[i] != 0 { if kd_is_upper(l[i] as int) { upper++; } else if kd_is_lower(l[i] as int) { lower++; } i++; }
+    if lower == 0 && upper > 1 { return true; }              // ALL CAPS
+    if last == ':' { return true; }
+    // Title Case: every word of 4+ letters starts with a capital
+    var caps = 0; var longw = 0; var k = 0;
+    while l[k] != 0 {
+        while l[k] != 0 && kd_is_space(l[k] as int) { k++; }
+        let a = k; while l[k] != 0 && !kd_is_space(l[k] as int) { k++; }
+        if k - a >= 4 { longw++; if kd_is_upper(l[a] as int) { caps++; } }
+    }
+    if longw >= 1 && caps == longw && w <= 7 { return true; }
+    if w <= 3 && kd_is_upper(l[0] as int) { return true; }
+    return false;
+}
+
+// ------------------------------------------------------------------ the parser
+fn kd_parse_lines(p: *KdParse, text: *u8) {
+    var lines: Vec<*u8>;
+    // split on \n, keeping empty lines
+    let n = strlen(text); var a = 0;
+    for i in 0..n + 1 {
+        if i == n || text[i] == 10 { lines.push(kd_sub(text, a, i)); a = i + 1; }
+    }
+    var in_fence = 0; var fence_len = 0;
+    var li = 0;
+    var front = false;
+    if p->md && lines.n > 0 && kd_eq(lines.p[0], "---") {
+        // YAML front matter: skip to the closing marker, remember `title:`
+        var e = -1;
+        for k in 1..lines.n { if kd_eq(lines.p[k], "---") || kd_eq(lines.p[k], "...") { e = k; break; } }
+        if e > 0 {
+            for k in 1..e {
+                if kd_starts(lines.p[k], "title:") {
+                    var t = kd_trim(lines.p[k] + 6);
+                    let tl = strlen(t);
+                    if tl >= 2 && (t[0] == 34 || t[0] == 39) && t[tl - 1] == t[0] { let u = kd_sub(t, 1, tl - 1); free(t); t = u; }
+                    if p->doc->title != null { free(p->doc->title); }
+                    p->doc->title = t;
+                }
+            }
+            li = e + 1; front = true;
+        }
+    }
+    var in_comment = false;
+    var prev_blank = true;
+    while li < lines.n {
+        let line = lines.p[li];
+        let ind = kd_indent(line);
+        let st = kd_lstrip_idx(line);
+        let l = line + st;                      // line without indentation
+        let blank = strlen(l) == 0;
+        var next_blank = true;
+        if li + 1 < lines.n { next_blank = strlen(lines.p[li + 1] + kd_lstrip_idx(lines.p[li + 1])) == 0; }
+
+        if p->md {
+            if in_fence != 0 {
+                var k = 0; while l[k] == in_fence { k++; }
+                if k >= fence_len && strlen(l + k) == 0 { in_fence = 0; }
+                li++; continue;
+            }
+            if in_comment { if strstr(l, "-->") >= 0 { in_comment = false; } li++; continue; }
+            if kd_starts(l, "<!--") { if strstr(l, "-->") < 0 { in_comment = true; } kd_flush(p); li++; continue; }
+            if (l[0] == '`' && l[1] == '`' && l[2] == '`') || (l[0] == '~' && l[1] == '~' && l[2] == '~') {
+                kd_flush(p);
+                in_fence = l[0] as int; var k = 0; while l[k] == in_fence { k++; } fence_len = k;
+                p->doc->ncode++;
+                li++; continue;
+            }
+        }
+        if blank { kd_flush(p); prev_blank = true; li++; continue; }
+
+        // setext heading underline
+        if p->para->len > 0 && p->pkind == KD_K_PARA && (kd_only_char(l, '=', 2) || (kd_only_char(l, '-', 2) && !kd_list_marker(l, 0) > 0)) && kd_count_char(p->para->p, ' ') < 14 {
+            let lvl = l[0] == '=' ? 1 : 2;
+            let t = strdup(p->para->p); p->para->len = 0; p->para->p[0] = 0;
+            kd_add_heading(p, t, lvl); free(t);
+            prev_blank = false; li++; continue;
+        }
+        if p->md {
+            if l[0] == '#' {                                           // ATX heading
+                var k = 0; while l[k] == '#' { k++; }
+                if k <= 6 && (l[k] == ' ' || l[k] == 0) {
+                    kd_flush(p);
+                    var e = strlen(l); while e > k && (l[e - 1] == '#' || l[e - 1] == ' ') { e--; }
+                    let t = kd_sub(l, k, e); kd_add_heading(p, t, k); free(t);
+                    prev_blank = false; li++; continue;
+                }
+            }
+            if kd_is_hrule(l) { kd_flush(p); prev_blank = true; li++; continue; }
+            if (l[0] == '|' || (kd_count_char(l, '|') >= 2 && kd_only_pipes_dashes(l))) { kd_flush(p); li++; continue; }   // table rows
+            if l[0] == '|' { kd_flush(p); li++; continue; }
+            if l[0] == '[' && strstr(l, "]:") > 0 && strstr(l, "]:") < strlen(l) - 3 && strstr(l, " ") > strstr(l, "]:") { kd_flush(p); li++; continue; }   // link reference
+            if l[0] == '>' {
+                var k = 0; while l[k] == '>' || l[k] == ' ' { k++; }
+                if strlen(l + k) == 0 { kd_flush(p); } else { kd_add_text(p, l + k, KD_K_QUOTE); }
+                prev_blank = false; li++; continue;
+            }
+        } else {
+            if kd_txt_heading(l, prev_blank, next_blank) && ind < 8 { kd_flush(p); kd_add_heading(p, l, 1); prev_blank = false; li++; continue; }
+        }
+        // list items (both formats)
+        var lm = kd_list_marker(l, 0);
+        var bullet_utf = false;
+        if lm == 0 && !p->md && (l[0] == '-' || l[0] == '*') && l[1] == ' ' { lm = 2; }
+        if lm > 0 && ind < 16 {
+            kd_flush(p);
+            var body = l + lm;
+            // task list boxes
+            if body[0] == '[' && (body[1] == ' ' || body[1] == 'x' || body[1] == 'X') && body[2] == ']' && body[3] == ' ' { body = body + 4; }
+            kd_add_text(p, body, KD_K_LIST);
+            prev_blank = false; li++; continue;
+        }
+        // continuation of a list item: indented text, or lazy continuation
+        if p->para->len > 0 && p->pkind == KD_K_LIST { kd_add_text(p, l, KD_K_LIST); prev_blank = false; li++; continue; }
+        // indented code after a blank line in Markdown
+        if p->md && prev_blank && ind >= 4 && p->para->len == 0 { li++; continue; }
+        kd_add_text(p, l, KD_K_PARA);
+        prev_blank = false;
+        li++;
+    }
+    kd_flush(p);
+    for i in 0..lines.n { free(lines.p[i]); }
+    lines.release();
+}
+fn kd_only_pipes_dashes(l: *u8) -> bool {
+    var i = 0; while l[i] != 0 { let c = l[i] as int; if c != '|' && c != '-' && c != ':' && c != ' ' { return false; } i++; } return true;
+}
+
+// ------------------------------------------------------------------ public API
+/// Build a document from text.  `fmt` is KD_FMT_TXT or KD_FMT_MD.  The text is copied.
+fn kd_doc_from_text(name: *u8, text: *u8, fmt: int) -> *KdDoc {
+    let d = alloc(sizeof(KdDoc)) as *KdDoc;
+    d->name = strdup(name); d->fmt = fmt; d->path = null;
+    var p: KdParse;
+    p.doc = d; p.para = sb_new(); p.pkind = KD_K_PARA; p.md = fmt == KD_FMT_MD; p.cur_section = 0; p.pemph = 0;
+    var none = strdup("");
+    var s0: KdSection; s0.title = none; s0.level = 0; s0.first = 0; s0.count = 0;
+    d->sections.push(s0);
+    let norm = kd_normalize(text);
+    kd_parse_lines(&p, norm);
+    free(norm); free(p.para->p); free(p.para as *u8);
+    kd_close_counts(d);
+    // title: explicit front matter, else the first level-1 heading (or first heading), else the file name
+    if d->title == null {
+        for i in 1..d->sections.n { if d->sections.p[i].level == 1 { d->title = strdup(d->sections.p[i].title); break; } }
+    }
+    if d->title == null && d->sections.n > 1 { d->title = strdup(d->sections.p[1].title); }
+    if d->title == null { d->title = kd_stem(name); }
+    return d;
+}
+
+/// supported extensions: txt, text, md, markdown, mdown, mkd (and no extension / log / rst / out as plain text)
+fn kd_format_of(path: *u8) -> int {
+    let e = kd_ext(path);
+    var r = -1;
+    if kd_eq(e, "md") || kd_eq(e, "markdown") || kd_eq(e, "mdown") || kd_eq(e, "mkd") || kd_eq(e, "mdx") { r = KD_FMT_MD; }
+    else if kd_eq(e, "txt") || kd_eq(e, "text") || kd_eq(e, "") || kd_eq(e, "log") || kd_eq(e, "rst") || kd_eq(e, "out") { r = KD_FMT_TXT; }
+    free(e);
+    return r;
+}
+
+/// Load a .txt or .md file.  Returns null (see kd_error) for unreadable files or unsupported types.
+fn kd_doc_load(path: *u8) -> *KdDoc {
+    let f = kd_format_of(path);
+    if f < 0 { kd_set_error(kd_cat3("unsupported document type: ", path, " (KDocAI reads .txt and .md)")); return null; }
+    var n = 0;
+    let t = kd_read_file(path, &n);
+    if t == null { return null; }
+    // a NUL byte in the first KiB means a binary file
+    for i in 0..kd_imin(n, 1024) { if t[i] == 0 { kd_set_error(kd_cat("binary file, not text: ", path)); free(t); return null; } }
+    let b = kd_basename(path);
+    let d = kd_doc_from_text(b, t, f);
+    free(b); free(t);
+    d->path = strdup(path);
+    return d;
+}
+
+fn kd_doc_text_of(d: *KdDoc, i: int) -> *u8 { return d->sents.p[i].text; }
+
+/// number of sentences with at least `minw` words
+fn kd_doc_usable(d: *KdDoc, minw: int) -> int {
+    var c = 0; for i in 0..d->sents.n { if d->sents.p[i].nwords >= minw { c++; } } return c;
+}
