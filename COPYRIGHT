@@ -1,0 +1,62 @@
+KDocAI (KDAI)
+Copyright (c) 2026 Divyanshu Sinha (github.com/DivyanshuSinha136)
+All rights reserved, except as granted by the license below.
+
+
+LICENSE
+
+KDocAI is free software released under the MIT License. The full text is in
+the file LICENSE. In short: you may use, copy, modify, merge, publish,
+distribute, sublicense and sell copies of the software, provided that the
+copyright notice above and the permission notice in LICENSE are included in
+all copies or substantial portions of it. The software is provided "as is",
+without warranty of any kind.
+
+
+WHAT IS COVERED
+
+  Source code        kdocai.kc, cli/, src/, examples/, tests/,
+                     build.sh
+  Build files        kcs.toml, kcs.lock
+  Documentation      README.md, API.md, docs/, CHANGELOG.md,
+                     RELEASE_NOTES.md, this file
+  Graphics           assets/ (banner, divider, footer and icon SVGs)
+  Sample data        corpus/ (sample documents and reference summaries)
+  Demo model         models/kdai-demo.kdm (parameters trained on the
+                     documents in corpus/)
+
+All of the above is distributed under the MIT License with the same
+copyright holder, unless a file states otherwise.
+
+
+BUNDLED AND REQUIRED COMPONENTS
+
+  KGPU 2.2.0 (deps/kgpu) and KGPU 2.3.0 (fetched by kcs, pinned in kcs.lock)
+    https://github.com/DivyanshuSinha136/KGPU
+    Copyright (c) 2026 Divyanshu Sinha. MIT License.
+
+  KingCobra compiler and standard library (kcs)
+    The compiler is a build tool and is not part of this distribution.
+    Programs built with it are subject to the terms that come with kcs.
+
+No other third-party code is included.
+
+
+TRAINED MODELS
+
+Models you train with KDocAI belong to you. The copyright in the training
+documents stays with their owners; make sure you have the right to use any
+text you train on. Summaries that KDocAI produces consist of sentences taken
+from the input document, so the rights in them are those of the input.
+
+
+CONTRIBUTIONS
+
+Unless you state otherwise, a contribution you submit for inclusion in KDocAI
+is licensed under the MIT License, and you confirm that you have the right to
+submit it. Contributors keep the copyright in their own contributions.
+
+
+CONTACT
+
+Divyanshu Sinha  -  github.com/DivyanshuSinha136
