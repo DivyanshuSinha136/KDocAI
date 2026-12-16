@@ -15,6 +15,7 @@
 **Fast, predictable, offline summaries of your documents. No cloud, no tokens, no surprises.**
 
 [Quick start](#quick-start) ·
+[Install as a library](#library) ·
 [Usage](#usage) ·
 [How it works](#how-it-works) ·
 [Training](#training) ·
@@ -258,6 +259,33 @@ Manage stored sessions with `kdai session list | show | delete | export`. Sessio
 
 <a id="library"></a>
 <h2><img src="assets/icons/code.svg" width="32" height="32" align="absmiddle" alt=""> Library</h2>
+
+### Install
+
+Install KDocAI into the global `kcs` package store (`~/.kcs/packages`) straight from GitHub:
+
+```sh
+kcs install https://github.com/DivyanshuSinha136/KDocAI@1.0.0
+```
+
+KDocAI needs **KGPU** at import time, and `kcs install` does not pull in a package's dependencies, so install it as well:
+
+```sh
+kcs install github.com/DivyanshuSinha136/KGPU@2.3.0
+```
+
+Then `import "kdocai.kc";` works from any program (`kcs list` shows what is installed, and `kcs uninstall kdocai` removes it).
+`@1.0.0` must match a git tag (`1.0.0` or `v1.0.0`) on the repository.
+
+> **Prefer a project dependency?** Instead of installing globally, add KDocAI to your own `kcs.toml`. KGPU is resolved
+> automatically from KDocAI's own manifest, and both are pinned in your `kcs.lock`:
+>
+> ```toml
+> [dependencies]
+> kdocai = "github.com/DivyanshuSinha136/KDocAI@1.0.0"
+> ```
+
+### Use
 
 ```kingcobra
 import "kdocai.kc";
